@@ -148,7 +148,7 @@ private:
 
   template<int bits, int channels, int rate>
   void DecodeBytes4() {
-    while (ptr_ < end_ - channels * bits / 8 &&
+    while (end_ - ptr_ >= channels * bits / 8 &&
            num_samples_ < (int)NELEM(samples_)) {
       int v = 0;
       if (channels == 1) {
@@ -269,9 +269,20 @@ private:
           default_output->println("Wrong format.");
           goto fail;
         }
-        channels_ = header(0) >> 16;
-        rate_ = header(1);
-        bits_ = header(3) >> 16;
+        // Check full-width fields before narrowing or using the frame size.
+        const uint32_t channels = header(0) >> 16;
+        const uint32_t bits = header(3) >> 16;
+        const uint32_t rate = header(1);
+        if ((channels != 1 && channels != 2) ||
+            (bits != 8 && bits != 16) ||
+            (rate != 44100 && rate != 22050 && rate != 11025)) {
+          default_output->println("Unsupported PCM format.");
+          effect_.set(nullptr);
+          goto fail;
+        }
+        channels_ = channels;
+        rate_ = rate;
+        bits_ = bits;
       } else {
          channels_ = 1;
          rate_ = 44100;
@@ -301,7 +312,7 @@ private:
         }
         sample_bytes_.set(len_);
 
-        if (start_ != 0.0) {
+        if (len_ && start_ != 0.0) {
           int samples = Fmod(start_, length()) * rate_;
           int bytes_to_skip = samples * channels_ * bits_ / 8;
           file_.Skip(bytes_to_skip);
@@ -317,7 +328,9 @@ private:
             len_ -= bytes_read;
             end_ = buffer + 8 + bytes_read;
           }
-          while (ptr_ < end_ - channels_ * bits_ / 8) {
+          // Decode every complete frame, including the last one at EOF.
+          // Only a partial frame needs to carry over to the next sector.
+          while (end_ - ptr_ >= channels_ * bits_ / 8) {
             DecodeBytes();
 
             while (written_ < num_samples_) {
