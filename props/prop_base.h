@@ -380,8 +380,17 @@ public:
 #ifdef PROFFIEOS_DEFERRED_SAVES
   bool GlobalSavePending() const { return global_save_.pending(); }
 
+  bool GlobalSaveDestination() const {
+    // Bind only after RestoreGlobalState mounted the volume. Both serial
+    // numbers can legitimately be zero, so neither is a presence flag.
+    return global_card_bound_ && (!LSFS::IsMounted() ||
+      (dosfs_volume.state == DOSFS_VOLUME_STATE_MOUNTED &&
+       dosfs_volume.product == global_card_ && dosfs_volume.serial == global_volume_));
+  }
+
   bool GlobalSaveBusy() {
-    return AmplifierIsActive() || AudioStreamWork::SDActive() || AvoidIdleSDAccess();
+    return AmplifierIsActive() || AudioStreamWork::SDActive() || AvoidIdleSDAccess() ||
+           (!LSFS::IsMounted() && (!LSFS::CanMount() || global_mount_failed_));
   }
 
   void ServiceGlobalSave(bool explicit_save) {
@@ -394,9 +403,11 @@ public:
       if (!explicit_save && !(state != saved_global_state)) return true;
       LOCK_SD(true);
       bool ok = false;
-      if ((explicit_save || !GlobalSaveBusy()) && LSFS::IsMounted() &&
-          dosfs_volume.state == DOSFS_VOLUME_STATE_MOUNTED &&
-          dosfs_volume.product == global_card_ && dosfs_volume.serial == global_volume_) {
+      // If the card disappeared, wait for a normal remount or an explicit
+      // save instead of initiating a blocking mount on every loop.
+      global_mount_failed_ = !LSFS::IsMounted();
+      if (!global_mount_failed_ && GlobalSaveDestination() &&
+          (explicit_save || !GlobalSaveBusy())) {
         ok = CommitGlobalState(state);
         // An ambiguous write error needs an explicit retry. Never alternate
         // over the last good copy, or hammer a failing card every loop.
@@ -410,11 +421,14 @@ public:
   DeferredSave<GlobalSettings> global_save_;
   uint32_t global_card_ = 0;
   uint32_t global_volume_ = 0;
+  bool global_card_bound_ = false;
+  bool global_mount_failed_ = false;
   bool global_save_failed_ = false;
 #endif
 
   void PollSaveColorChange() {
 #ifdef PROFFIEOS_DEFERRED_SAVES
+    if (!GlobalSaveDestination()) return;
     GlobalSettings state = CurrentGlobalSettings();
     if (GlobalSavePending() || state != saved_global_state) global_save_.queue(state);
     if (GlobalSaveBusy() || AudioStreamWork::sd_is_locked()) return;
@@ -802,6 +816,7 @@ public:
 #endif
     saved_global_state.ReadINIFromDir(NULL, "global");
 #ifdef PROFFIEOS_DEFERRED_SAVES
+    global_card_bound_ = LSFS::IsMounted() && dosfs_volume.state == DOSFS_VOLUME_STATE_MOUNTED;
     global_card_ = dosfs_volume.product;
     global_volume_ = dosfs_volume.serial;
 #endif
@@ -837,6 +852,10 @@ public:
   void SaveGlobalState() {
 #if defined(SAVE_VOLUME) || defined(SAVE_BLADE_DIMMING) || defined(SAVE_CLASH_THRESHOLD)
 #ifdef PROFFIEOS_DEFERRED_SAVES
+    if (!GlobalSaveDestination()) {
+      STDERR << "Global settings volume unavailable.\n";
+      return;
+    }
     global_save_.queue(CurrentGlobalSettings());
     ServiceGlobalSave(true);
 #else
