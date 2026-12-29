@@ -25,7 +25,43 @@
 #define AUDIO_CLASH_SUPPRESSION_LEVEL 10
 #endif
 
-class SaveGlobalStateFile : public ConfigFile {
+#if defined(ARDUINO_ARCH_STM32L4) && defined(ENABLE_AUDIO) && defined(ENABLE_SD) && \
+    !defined(DISABLE_DEFERRED_SAVES) && defined(__has_include) && \
+    (defined(SAVE_VOLUME) || defined(SAVE_BLADE_DIMMING) || defined(SAVE_CLASH_THRESHOLD))
+#if __has_include(<DeferredSave.h>)
+#include <DeferredSave.h>
+#define PROFFIEOS_DEFERRED_SAVES
+#endif
+#endif
+
+// Only these values belong to the snapshot. ConfigFile owns a linked list
+// and the iteration and target of the last successful commit.
+struct GlobalSettings {
+#ifdef SAVE_CLASH_THRESHOLD
+  float clash_threshold;
+#endif
+#ifdef SAVE_VOLUME
+  int volume;
+#endif
+#ifdef SAVE_BLADE_DIMMING
+  int dimming;
+#endif
+  bool operator!=(const GlobalSettings& other) const {
+    return false
+#ifdef SAVE_CLASH_THRESHOLD
+      || clash_threshold != other.clash_threshold
+#endif
+#ifdef SAVE_VOLUME
+      || volume != other.volume
+#endif
+#ifdef SAVE_BLADE_DIMMING
+      || dimming != other.dimming
+#endif
+      ;
+  }
+};
+
+class SaveGlobalStateFile : public ConfigFile, public GlobalSettings {
 public:
   void iterateVariables(VariableOP *op) override {
 #ifdef SAVE_CLASH_THRESHOLD
@@ -38,15 +74,6 @@ public:
     CONFIG_VARIABLE2(dimming, 16384);
 #endif
   }
-#ifdef SAVE_CLASH_THRESHOLD
-  float clash_threshold;
-#endif
-#ifdef SAVE_VOLUME
-  int volume;
-#endif
-#ifdef SAVE_BLADE_DIMMING
-  int dimming;
-#endif
 };
 
 bool PRINT_CHECK_BLADE = false;
@@ -323,20 +350,22 @@ public:
     return false;
   }
 
-  void SaveVolumeIfNeeded() {
-    if (0
+  GlobalSettings CurrentGlobalSettings() {
+    GlobalSettings state;
+#ifdef SAVE_CLASH_THRESHOLD
+    state.clash_threshold = GetCurrentClashThreshold();
+#endif
 #ifdef SAVE_VOLUME
-      || dynamic_mixer.get_volume() != saved_global_state.volume
+    state.volume = dynamic_mixer.get_volume();
 #endif
 #ifdef SAVE_BLADE_DIMMING
-      || SaberBase::GetCurrentDimming() != saved_global_state.dimming
+    state.dimming = SaberBase::GetCurrentDimming();
 #endif
-#ifdef SAVE_CLASH_THRESHOLD
-      || GetCurrentClashThreshold() != saved_global_state.clash_threshold
-#endif
-      ) {
-      SaveGlobalState();
-    }
+    return state;
+  }
+
+  void SaveVolumeIfNeeded() {
+    if (CurrentGlobalSettings() != saved_global_state) SaveGlobalState();
   }
 
   void SaveColorChangeIfNeeded() {
@@ -348,12 +377,56 @@ public:
 #endif
   }
 
+#ifdef PROFFIEOS_DEFERRED_SAVES
+  bool GlobalSavePending() const { return global_save_.pending(); }
+
+  bool GlobalSaveBusy() {
+    return AmplifierIsActive() || AudioStreamWork::SDActive() || AvoidIdleSDAccess();
+  }
+
+  void ServiceGlobalSave(bool explicit_save) {
+    if (!GlobalSavePending()) return;
+    if (!explicit_save && global_save_failed_) return;
+    global_save_.service(!explicit_save && GlobalSaveBusy(),
+                         !explicit_save && AudioStreamWork::sd_is_locked(),
+                         [this, explicit_save](const GlobalSettings& state) {
+      // A change can be undone during playback. Do not write the stale value.
+      if (!explicit_save && !(state != saved_global_state)) return true;
+      LOCK_SD(true);
+      bool ok = false;
+      if ((explicit_save || !GlobalSaveBusy()) && LSFS::IsMounted() &&
+          dosfs_volume.state == DOSFS_VOLUME_STATE_MOUNTED &&
+          dosfs_volume.product == global_card_ && dosfs_volume.serial == global_volume_) {
+        ok = CommitGlobalState(state);
+        // An ambiguous write error needs an explicit retry. Never alternate
+        // over the last good copy, or hammer a failing card every loop.
+        global_save_failed_ = !ok;
+      }
+      LOCK_SD(false);
+      return ok;
+    });
+  }
+
+  DeferredSave<GlobalSettings> global_save_;
+  uint32_t global_card_ = 0;
+  uint32_t global_volume_ = 0;
+  bool global_save_failed_ = false;
+#endif
+
   void PollSaveColorChange() {
+#ifdef PROFFIEOS_DEFERRED_SAVES
+    GlobalSettings state = CurrentGlobalSettings();
+    if (GlobalSavePending() || state != saved_global_state) global_save_.queue(state);
+    if (GlobalSaveBusy() || AudioStreamWork::sd_is_locked()) return;
+    SaveColorChangeIfNeeded();
+    ServiceGlobalSave(false);
+#else
 #ifdef ENABLE_AUDIO
     if (AmplifierIsActive()) return; // Do it later
 #endif
     SaveColorChangeIfNeeded();
     SaveVolumeIfNeeded();
+#endif
   }
 
   BladeSet BladeOff() {
@@ -723,7 +796,15 @@ public:
   SaveGlobalStateFile saved_global_state;
   void RestoreGlobalState() {
 #if defined(SAVE_VOLUME) || defined(SAVE_BLADE_DIMMING) || defined(SAVE_CLASH_THRESHOLD)
+#ifdef PROFFIEOS_DEFERRED_SAVES
+    // A blade rescan can reload global settings before a waiting save.
+    if (GlobalSavePending()) return;
+#endif
     saved_global_state.ReadINIFromDir(NULL, "global");
+#ifdef PROFFIEOS_DEFERRED_SAVES
+    global_card_ = dosfs_volume.product;
+    global_volume_ = dosfs_volume.serial;
+#endif
 
 #ifdef SAVE_CLASH_THRESHOLD
     SetClashThreshold(saved_global_state.clash_threshold);
@@ -742,19 +823,25 @@ public:
 #endif
   }
 
+  bool CommitGlobalState(const GlobalSettings& state) {
+    PVLOG_STATUS << "Saving Global State\n";
+    GlobalSettings& saved = saved_global_state;
+    GlobalSettings previous = saved;
+    saved = state;
+    if (saved_global_state.WriteToRootDir("global")) return true;
+    saved = previous;
+    STDERR << "Global settings save failed.\n";
+    return false;
+  }
+
   void SaveGlobalState() {
 #if defined(SAVE_VOLUME) || defined(SAVE_BLADE_DIMMING) || defined(SAVE_CLASH_THRESHOLD)
-    PVLOG_STATUS << "Saving Global State\n";
-#ifdef SAVE_CLASH_THRESHOLD
-    saved_global_state.clash_threshold = GetCurrentClashThreshold();
+#ifdef PROFFIEOS_DEFERRED_SAVES
+    global_save_.queue(CurrentGlobalSettings());
+    ServiceGlobalSave(true);
+#else
+    CommitGlobalState(CurrentGlobalSettings());
 #endif
-#ifdef SAVE_VOLUME
-    saved_global_state.volume = dynamic_mixer.get_volume();
-#endif
-#ifdef SAVE_BLADE_DIMMING
-    saved_global_state.dimming = SaberBase::GetCurrentDimming();
-#endif
-    saved_global_state.WriteToRootDir("global");
 #endif
   }
 
