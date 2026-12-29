@@ -5,6 +5,10 @@
 #include "../common/state_machine.h"
 #include "audiostream.h"
 
+#if PROFFIE_WAV_READ_AHEAD && defined(DOSFS_BUFFERED_READER_PREFETCH)
+#define PROFFIE_WAV_CACHE_SERVICE
+#endif
+
 // Simple upsampler code, doubles the number of samples with
 // 2-lobe lanczos upsampling.
 #define UPSCALE_C1 24757
@@ -108,6 +112,9 @@ public:
   // No need to stop interrupts since this is
   // already called from the reader (interrupt) thread.
   void StopFromReader() override {
+#ifdef PROFFIE_WAV_CACHE_SERVICE
+    decoding_.set(false);
+#endif
     run_.set(false);
     state_machine_.reset_state_machine();
     effect_.set(nullptr);
@@ -206,6 +213,11 @@ private:
 
   void loop() {
     STATE_MACHINE_BEGIN();
+#ifdef PROFFIE_WAV_CACHE_SERVICE
+    // A DMA stop can reset the coroutine between the player checking the
+    // cache and entering read(). Never take the open/close path under lock.
+    while (cache_only_) YIELD();
+#endif
     while (true) {
       while (!run_.get() && !effect_.get()) {
 #if PROFFIE_WAV_READ_AHEAD
@@ -331,9 +343,27 @@ private:
           start_ = 0.0;
         }
 
+#ifdef PROFFIE_WAV_CACHE_SERVICE
+        decoding_.set(true);
+#endif
         while (len_) {
           {
+#ifdef PROFFIE_WAV_CACHE_SERVICE
+            // Resume at the same sector after a miss. Leaving the PCM loop
+            // always yields before any header read, seek, close or reopen.
+            int bytes_read;
+            for (;;) {
+              if (!cache_only_) {
+                bytes_read = ReadFile(file_.AlignRead(std::min<size_t>(len_, 512u)));
+                break;
+              }
+              bytes_read = file_.ReadCached(buffer + 8, file_.AlignRead(std::min<size_t>(len_, 512u)));
+              if (bytes_read > 0) break;
+              YIELD();
+            }
+#else
             int bytes_read = ReadFile(file_.AlignRead(std::min<size_t>(len_, 512u)));
+#endif
             if (bytes_read <= 0) goto fail;
             len_ -= bytes_read;
             end_ = buffer + 8 + bytes_read;
@@ -362,6 +392,9 @@ private:
           }
           ptr_ = buffer + 8 - (end_ - ptr_);
         }
+#ifdef PROFFIE_WAV_CACHE_SERVICE
+        decoding_.set(false);
+#endif
         YIELD();
       }
 
@@ -370,6 +403,9 @@ private:
       continue;
 
   fail:
+#ifdef PROFFIE_WAV_CACHE_SERVICE
+      decoding_.set(false);
+#endif
       // A retry or following effect must not spin on a poisoned reader.
       effect_.set(nullptr);
       Close();
@@ -381,12 +417,34 @@ private:
   }
 
 public:
+#ifdef PROFFIE_WAV_CACHE_SERVICE
+  bool CanDecodeCached() const {
+    return decoding_.get() && run_.get() && file_.CanReadCached();
+  }
+  void UseCacheOnly(bool enabled) { cache_only_ = enabled; }
+  void Prefetch() {
+    // Limit preparation even if the interrupt keeps consuming the cache.
+    for (unsigned i = 0; i < (WAV_READ_AHEAD_BYTES + 2047) / 2048; ++i)
+      file_.Prefetch();
+  }
+#endif
   // Called from interrupt handler.
   int read(int16_t* dest, int to_read) override {
     SCOPED_PROFILER();
+#ifdef PROFFIE_WAV_CACHE_SERVICE
+    if (cache_only_ && !CanDecodeCached()) return 0;
+#endif
     dest_ = dest;
     to_read_ = to_read;
     loop();
+#ifdef PROFFIE_WAV_CACHE_SERVICE
+    if (cache_only_ && !run_.get()) {
+      // A stop while decoding must win over the coroutine's next yield.
+      state_machine_.reset_state_machine();
+      written_ = num_samples_ = 0;
+      return 0;
+    }
+#endif
     return dest_ - dest;
   }
 
@@ -444,6 +502,10 @@ private:
 
   bool wav_;
 
+#ifdef PROFFIE_WAV_CACHE_SERVICE
+  POAtomic<bool> decoding_{false};
+  bool cache_only_ = false;
+#endif
   WavFileReader file_;
 
   size_t len_ = 0;

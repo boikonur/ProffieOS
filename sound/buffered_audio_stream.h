@@ -71,6 +71,7 @@ private:
     if (eof_.get() || !stream_.get()) return 0;
     return N - buffered();
   }
+protected:
   bool FillBuffer() override {
     SCOPED_PROFILER();
     if (stream_.get()) {
@@ -91,6 +92,7 @@ private:
     }
     return stream_.get() && space_available() > 0 && !eof_.get();
   }
+private:
   POAtomic<ProffieOSAudioStream*> stream_;
   // Note, these are assumed to be atomic, 8-bit processors won't work.
   POAtomic<size_t> buf_start_;

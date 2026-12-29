@@ -107,6 +107,20 @@ public:
     clear();
   }
 
+#ifdef PROFFIE_WAV_CACHE_SERVICE
+  void PrepareForLock() override {
+    if (!pause_.get() && wav.CanDecodeCached()) wav.Prefetch();
+  }
+
+  void FillFromCache() override {
+    if (!pause_.get() && wav.CanDecodeCached()) {
+      wav.UseCacheOnly(true);
+      FillBuffer();
+      wav.UseCacheOnly(false);
+    }
+  }
+#endif
+
   void CloseFiles() override { wav.Close(); }
 
   const char* Filename() const {
