@@ -500,6 +500,9 @@ public:
     stm32l4_system_saiclk_configure(SYSTEM_SAICLK_NONE);
 
     stm32l4_dma_disable(&dma);
+#ifdef PROFFIE_WAV_WRITE_RESERVE
+    ResetReservedAudio();
+#endif
 #if defined(ENABLE_I2S_OUT) || defined(ENABLE_SPDIF_OUT)
     stm32l4_dma_disable(&dma2);
 #endif
@@ -572,7 +575,14 @@ public:
   }
 
   // TODO: Replace with enable/disable
+#ifdef PROFFIE_WAV_WRITE_RESERVE
+  bool isOnForWrite() const { return on_ && stream_ == &dynamic_mixer; }
+#endif
+
   void SetStream(class ProffieOSAudioStream* stream) {
+#ifdef PROFFIE_WAV_WRITE_RESERVE
+    if (!stream) ResetReservedAudio();
+#endif
     stream_ = stream;
   }
 
@@ -638,12 +648,21 @@ private:
 
 #ifdef DAC_GET_FLOATS
     float data[AUDIO_BUFFER_SIZE];
-#else    
+#elif defined(PROFFIE_WAV_WRITE_RESERVE) && defined(USE_I2S) && CHANNELS == 1
+    // Native mono already has the final sample format. The DMA engine is
+    // reading the other half. Reuse this half for the 44-sample block
+    // instead of reserving a second copy on the interrupt stack.
+    int16_t* data = dest;
+#else
     int16_t data[AUDIO_BUFFER_SIZE];
 #endif    
     int n = 0;
     if (stream_) {
+#ifdef PROFFIE_WAV_WRITE_RESERVE
+      n = ReadReservedAudio(data);
+#else
       n = dynamic_mixer.read(data, AUDIO_BUFFER_SIZE);
+#endif
     }
     while (n < AUDIO_BUFFER_SIZE) data[n++] = 0;
 

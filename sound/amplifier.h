@@ -20,6 +20,9 @@ public:
   const char* name() override { return "Amplifier"; }
 
   bool Active() {
+#ifdef PROFFIE_WAV_WRITE_RESERVE
+    if (AudioWriteReserve::Active()) return true;
+#endif
 //    if (saber_synth.on_) return true;
 //    if (audio_splicer.isPlaying()) return true;
     if (beeper.isPlaying()) return true;

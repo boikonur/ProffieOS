@@ -116,6 +116,12 @@ public:
   
   static bool sd_is_locked() { return sd_locked.get() > 0; }
 
+#ifdef PROFFIE_WAV_WRITE_COVERAGE
+  static bool ServingCache() {
+    return sd_locked.get() == 1 && cache_service_.get();
+  }
+#endif
+
   static void CloseAllOpenFiles() {
     for (AudioStreamWork *d = data_streams; d; d=d->next_)
       d->CloseFiles();
@@ -155,11 +161,25 @@ private:
       return;
     }
     Looper::CheckFrozen();
+#ifdef PROFFIE_WAV_WRITE_COVERAGE
+    // Let every voice move resident audio into its ring before any
+    // single SD read can block the rest during catch-up.
+    if (RenderingAhead()) {
+      for (AudioStreamWork *d = data_streams; d; d = d->next_)
+        d->FillFromCache();
+    }
+#endif
 #if 1
     // Yes, it's a selection sort, luckily there's not a lot of
     // AudioStreamWork instances.
     int i;
     for (i = 0; i < 50; i++) {
+#ifdef PROFFIE_WAV_WRITE_RESERVE
+      // The mixer can run twice per callback while it builds a reserve.
+      // Yield to queued timer work during long catch-up refills. The next
+      // DMA callback schedules another pass even on a cache miss.
+      if (i == 3 && RenderingAhead()) break;
+#endif
       size_t max_space = 0;
       for (AudioStreamWork *d = data_streams; d; d=d->next_) {
 	size_t space = d->space_available();

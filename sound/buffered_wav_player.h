@@ -111,6 +111,10 @@ public:
 #ifdef PROFFIE_WAV_SHARED_POOL
   void PrepareCache() override { WavFileReader::PrepareCache(); }
 #endif
+#ifdef PROFFIE_WAV_WRITE_COVERAGE
+  bool NativePCM() const { return wav.NativePCM(); }
+  unsigned CachedSamples() const { return wav.CachedSamples(); }
+#endif
   bool PrepareForLock(unsigned pass) override {
     return !pause_.get() && wav.CanDecodeCached() && wav.Prefetch(pass);
   }

@@ -387,6 +387,18 @@ private:
           // Decode every complete frame, including the last one at EOF.
           // Only a partial frame needs to carry over to the next sector.
           while (end_ - ptr_ >= channels_ * bits_ / 8) {
+#if defined(PROFFIE_WAV_WRITE_COVERAGE) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+            // Native mono PCM needs neither conversion nor resampling.
+            if (channels_ == 1 && bits_ == 16 && rate_ == AUDIO_RATE) {
+              while (!to_read_) YIELD();
+              int n = std::min<int>(to_read_, (end_ - ptr_) / 2);
+              memcpy(dest_, ptr_, n * 2);
+              ptr_ += n * 2;
+              dest_ += n;
+              to_read_ -= n;
+              continue;
+            }
+#endif
             DecodeBytes();
 
             while (written_ < num_samples_) {
@@ -407,6 +419,10 @@ private:
                     end_ - ptr_);
           }
           ptr_ = buffer + 8 - (end_ - ptr_);
+#ifdef PROFFIE_WAV_WRITE_COVERAGE
+          // Only the partial frame remains if the next sector misses.
+          end_ = buffer + 8;
+#endif
         }
 #ifdef PROFFIE_WAV_CACHE_SERVICE
         decoding_.set(false);
@@ -439,6 +455,17 @@ public:
   bool CanDecodeCached() const {
     return decoding_.get() && run_.get() && file_.CanReadCached();
   }
+#ifdef PROFFIE_WAV_WRITE_COVERAGE
+  bool NativePCM() const {
+    return CanDecodeCached() && channels_ == 1 && bits_ == 16 && rate_ == AUDIO_RATE;
+  }
+  // Inspect only while PendSV cannot advance the decoder. Never count
+  // beyond the current PCM chunk or a failed reader.
+  unsigned CachedSamples() const {
+    if (!NativePCM() || file_.Failed()) return 0;
+    return num_samples_ - written_ + (end_ - ptr_ + file_.CachedBytes(len_)) / 2;
+  }
+#endif
   void UseCacheOnly(bool enabled) { cache_only_ = enabled; }
   bool Prefetch(unsigned pass) {
     const unsigned limit = file_.PrefetchPasses();

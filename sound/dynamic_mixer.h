@@ -60,43 +60,91 @@ public:
     SCOPED_PROFILER();
     int32_t sum[AUDIO_BUFFER_SIZE];
     int ret = elements;
-    int v = 0, v2 = 0;
-    num_samples_ += elements;
+    if (!elements) last_sum_ = last_sample_ = 0;
     while (elements) {
-      int to_do = std::min(elements, (int)NELEM(sum));
-      for (int i = 0; i < to_do; i++) sum[i] = 0;
-      for (int i = 0; i < N; i++) {
-	if (!streams_[i]) continue;
-        int e = streams_[i]->read(data, to_do);
-	if (e < to_do && !streams_[i]->eof()) {
-	  underflow_count_ += 1;
-	}
-        for (int j = 0; j < e; j++) {
-          sum[j] += data[j];
-        }
-      }
-
-      for (int i = 0; i < to_do; i++) {
-        v = sum[i];
-//        vol_ = ((vol_ + abs(v)) * 255) >> 8;
-	vol_ += abs(v);
-	vol_ -= (vol_ + 255) >> 8;
-        v2 = v * volume_ / (my_sqrt(vol_) + 100);
-//	v2 = (int)((v * (float)volume_)/(sqrtf(vol_)+100.0f));
-        data[i] = clamptoi16(v2);
-        peak_sum_ = std::max<int32_t>(abs(v), peak_sum_);
-        peak_ = std::max<int32_t>(abs(v2), peak_);
-      }
-      data += to_do;
-      elements -= to_do;
+      int n = std::min(elements, (int)NELEM(sum));
+      MixBlock(sum, data, n);
+      data += n;
+      elements -= n;
     }
-    last_sample_ = v2;
-    last_sum_ = v;
-    
-//    STDOUT.println(vol_);
     return ret;
   }
 
+  // Share one accumulator between direct playback, render-ahead and
+  // dequeue. A fallback must never nest two full mixer frames on the ISR.
+  __attribute__((always_inline)) void MixBlock(int32_t* sum, int16_t* data, int n) {
+    std::fill_n(sum, n, 0);
+    AddInputs(sum, data, n, 0, N);
+    Output(sum, data, n);
+  }
+
+  // Seven signed 16-bit WAVs sum to [-229376, 229369]. Keep all 19 bits
+  // until playback so the live inputs and master gain use the same
+  // compressor as direct playback. Blocks can start at odd byte offsets.
+  static constexpr unsigned wav_block_bytes = (AUDIO_BUFFER_SIZE * 19 + 7) / 8;
+  void MixWav(int32_t* sum, int16_t* scratch, uint8_t* block) {
+    static_assert(N == 9, "Expected seven WAVs, beeper and speech");
+    std::fill_n(sum, AUDIO_BUFFER_SIZE, 0);
+    AddInputs(sum, scratch, AUDIO_BUFFER_SIZE, 0, N - 2);
+    uint32_t bits = 0;
+    unsigned used = 0;
+    for (int i = 0; i < AUDIO_BUFFER_SIZE; i++) {
+      int32_t sample = sum[i];
+      bits |= (uint32_t(sample) & 0x7ffffu) << used;
+      used += 19;
+      while (used >= 8) {
+        *block++ = uint8_t(bits);
+        bits >>= 8;
+        used -= 8;
+      }
+    }
+    if (used) *block = uint8_t(bits);
+  }
+
+  void PlayWavMix(int32_t* sum, int16_t* data, const uint8_t* block) {
+    uint32_t bits = 0;
+    unsigned used = 0;
+    for (int i = 0; i < AUDIO_BUFFER_SIZE; i++) {
+      while (used < 19) {
+        bits |= uint32_t(*block++) << used;
+        used += 8;
+      }
+      // Sign extend without shifting a negative integer.
+      sum[i] = int32_t(bits & 0x3ffffu) - int32_t(bits & 0x40000u);
+      bits >>= 19;
+      used -= 19;
+    }
+    AddInputs(sum, data, AUDIO_BUFFER_SIZE, N - 2, N);
+    Output(sum, data, AUDIO_BUFFER_SIZE);
+  }
+
+private:
+  __attribute__((always_inline)) void AddInputs(int32_t* sum, int16_t* data, int n, int first, int end) {
+    for (int i = first; i < end; i++) {
+      if (!streams_[i]) continue;
+      int e = streams_[i]->read(data, n);
+      if (e < n && !streams_[i]->eof()) underflow_count_ += 1;
+      for (int j = 0; j < e; j++) sum[j] += data[j];
+    }
+  }
+
+  __attribute__((always_inline)) void Output(const int32_t* sum, int16_t* data, int n) {
+    num_samples_ += n;
+    int v = 0, v2 = 0;
+    for (int i = 0; i < n; i++) {
+      v = sum[i];
+      vol_ += abs(v);
+      vol_ -= (vol_ + 255) >> 8;
+      v2 = v * volume_ / (my_sqrt(vol_) + 100);
+      data[i] = clamptoi16(v2);
+      peak_sum_ = std::max<int32_t>(abs(v), peak_sum_);
+      peak_ = std::max<int32_t>(abs(v2), peak_);
+    }
+    last_sample_ = v2;
+    last_sum_ = v;
+  }
+
+public:
   // No volume, no clamping!
   int read(float* data, int elements) {
     SCOPED_PROFILER();
