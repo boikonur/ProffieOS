@@ -5,13 +5,13 @@
 
 // Optional for a sustained transfer with stable playback. The DMA callback
 // remains the only mixer consumer. It renders up to two blocks into the
-// existing WAV pool and plays the oldest. End() drains in order. Effects,
-// stops and volume changes can take up to 185 callbacks to become audible.
+// existing WAV pool and plays the oldest. End() drains in order. WAV
+// changes can take 155 callbacks. Master gain, beeps and speech stay live.
 class AudioWriteReserve {
   using Reader = WavFileReader;
-  static constexpr unsigned block_bytes = AUDIO_BUFFER_SIZE * sizeof(int16_t);
+  static constexpr unsigned block_bytes = decltype(dynamic_mixer)::wav_block_bytes;
   static constexpr unsigned blocks = (Reader::reserve_bytes - 2) / block_bytes;
-  static_assert(blocks > 1 && blocks <= 255, "Reserve block index must fit");
+  static_assert(blocks > 2 && blocks <= 255, "Reserve block index must fit");
   static uint8_t* storage() { return Reader::pool_ + sizeof(Reader::pool_) - Reader::reserve_bytes; }
   static uint8_t& head() { return storage()[blocks * block_bytes]; }
   static uint8_t& count() { return storage()[blocks * block_bytes + 1]; }
@@ -22,11 +22,11 @@ class AudioWriteReserve {
     return false;
   }
 
-  static bool CanRender() {
+  static bool CanRender(int needed = AUDIO_BUFFER_SIZE) {
     bool playing = false;
     for (auto& player : wav_players) {
       if (!player.isPlaying()) continue;
-      if (player.buffered() < AUDIO_BUFFER_SIZE) return false;
+      if (player.buffered() < needed) return false;
       playing = true;
     }
     return playing;
@@ -39,6 +39,7 @@ public:
   // a slice while a refill or a cache-only decoder could be using it.
   static bool Begin() {
     if (__get_IPSR() || AudioStreamWork::sd_is_locked() || Active() ||
+        AUDIO_BUFFER_SIZE_BYTES < 9 * AUDIO_BUFFER_SIZE ||
         !dac.isOnForWrite() || !CanRender()) return false;
     AudioStreamWork::LockSD_nomount(true);
     Reader::Redistribute(Reader::reserve_bytes);
@@ -49,20 +50,23 @@ public:
   }
 
   // Check before each chunk while unlocked. A false result gives the
-  // scheduler time to recover. It never indicates a completed write.
+  // scheduler time to recover. Require 154 mixed blocks and another nine
+  // in every active ring. Cached PCM can extend this during a long write.
   static bool Ready() {
     return (Reader::Layout() & (Reader::reserved | Reader::draining)) == Reader::reserved &&
-        __atomic_load_n(&count(), __ATOMIC_ACQUIRE) >= blocks - 12;
+        __atomic_load_n(&count(), __ATOMIC_ACQUIRE) >= blocks - 2 && CanRender(9 * AUDIO_BUFFER_SIZE);
   }
 
-  // Claim only an already mounted card. The queued output covers the
-  // transaction, so the ordinary per-voice read-ahead pass is unnecessary.
+  // Prime the readers on an already mounted volume. Interrupts may
+  // consume the reserve during preparation, so check again afterwards.
   // Release once with LOCK_SD(false), including after a short write.
   static bool TryLock() {
     if (__get_IPSR() || AudioStreamWork::sd_is_locked() || !Ready() ||
-        !LSFS::IsMounted() || AvoidIdleSDAccess()) return false;
-    AudioStreamWork::LockSD_nomount(true);
-    if (Ready() && dosfs_volume.state == DOSFS_VOLUME_STATE_MOUNTED) return true;
+        !LSFS::IsMounted() || AvoidIdleSDAccess() ||
+        dosfs_volume.state != DOSFS_VOLUME_STATE_MOUNTED) return false;
+    AudioStreamWork::LockSD(true);
+    if (Ready() && LSFS::IsMounted() && !AvoidIdleSDAccess() &&
+        dosfs_volume.state == DOSFS_VOLUME_STATE_MOUNTED) return true;
     AudioStreamWork::LockSD(false);
     return false;
   }
@@ -78,22 +82,26 @@ public:
 
   // Use the DAC's own output block as scratch. No additional PCM arrays.
   static int Read(int16_t* data) {
-    if (!Active()) return dynamic_mixer.read(data, AUDIO_BUFFER_SIZE);
+    int32_t sum[AUDIO_BUFFER_SIZE];
+    if (!Active()) {
+      dynamic_mixer.MixBlock(sum, data, AUDIO_BUFFER_SIZE);
+      return AUDIO_BUFFER_SIZE;
+    }
     unsigned n = count(), start = head();
     const bool drain = Reader::Layout() & Reader::draining;
     if (!drain) {
       for (int i = 0; i < 2 && n < blocks && CanRender(); ++i) {
-        dynamic_mixer.read(data, AUDIO_BUFFER_SIZE);
         const unsigned tail = (start + n) % blocks;
-        memcpy(storage() + tail * block_bytes, data, block_bytes);
+        dynamic_mixer.MixWav(sum, data, storage() + tail * block_bytes);
         ++n;
       }
     }
     if (!n) {
       if (drain || !Playing()) Reset();
-      return dynamic_mixer.read(data, AUDIO_BUFFER_SIZE);
+      dynamic_mixer.MixBlock(sum, data, AUDIO_BUFFER_SIZE);
+      return AUDIO_BUFFER_SIZE;
     }
-    memcpy(data, storage() + start * block_bytes, block_bytes);
+    dynamic_mixer.PlayWavMix(sum, data, storage() + start * block_bytes);
     head() = (start + 1) % blocks;
     __atomic_store_n(&count(), uint8_t(n - 1), __ATOMIC_RELEASE);
     if (drain && n == 1) Reset();

@@ -209,7 +209,10 @@ public:
     // Batch small transfers, leaving at least two thirds of a normal
     // slice available before a top-up. Tiny pools refill every sector.
     const size_t bytes = slot_->reader.capacity();
-    slot_->reader.prefetch(bytes >= 6144 ? 2048 : bytes >= 3072 ? 1024 : 512);
+    // A long mixed reserve can cover refilling two sectors together.
+    // Avoid a separate card transaction for each voice on every sector.
+    const bool paired = bytes >= 3072 || (Layout() & reserved);
+    slot_->reader.prefetch(bytes >= 6144 ? 2048 : paired ? 1024 : 512);
 #else
     slot_->reader.prefetch();
 #endif

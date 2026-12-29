@@ -10,12 +10,12 @@ Open files share the pool in whole 512-byte sectors. With one file, half stays a
 
 | Cached voices | Input space per voice | Mono 44.1 kHz, 16-bit, full slice |
 | ---: | ---: | ---: |
-| 1â€“2 | 12 KiB | 139 ms |
+| 1–2 | 12 KiB | 139 ms |
 | 3 | 8 KiB | 93 ms |
 | 4 | 6 KiB | 70 ms |
-| 5 | 4.5â€“5 KiB | 52â€“58 ms |
+| 5 | 4.5–5 KiB | 52–58 ms |
 | 6 | 4 KiB | 46 ms |
-| 7 | 3â€“3.5 KiB | 35â€“41 ms |
+| 7 | 3–3.5 KiB | 35–41 ms |
 
 These times describe the input bytes in a **full** slice. Stereo halves them. Less data can be available, and a card can stall longer. Opening another file or crossing a loop boundary can require unlocked service. Count shortfalls on each voice independently, even when the mixed output sounds continuous.
 
@@ -27,9 +27,19 @@ Prefer `TryLockSDForBackgroundWrite()` for work that can wait for silence. On ST
 
 ### Sustained transfers with stable audio
 
-The optional `AudioWriteReserve` API supports V3 with a shared pool of at least 24 KiB and the native 16-bit mono mixer output. It does not change ordinary foreground locks or the timing of interactive effects outside a transfer. Enable it **only during stable playback** where up to about 185 ms of added control, fade and sound latency is acceptable. The player position and mix levels then describe audio ahead of the speaker. Do not select this mode for reactive saber actions. Separate line outputs and floating-point filters retain normal playback.
+Use `AudioWriteReserve` on V3 **only for stable WAV playback**. It needs a shared pool of at least 24 KiB, the native 16-bit mono mixer output and player rings that hold at least 396 samples. The stock 512-sample rings work unchanged. Ordinary foreground writes remain synchronous and use no mixed reserve. Separate line outputs and floating-point filters retain normal playback.
 
-The DMA callback mixes up to two blocks of 44 samples and plays the oldest. It borrows 16 KiB from the existing input pool, leaving 8 KiB for the WAV readers at the default setting. The same callback and player rings serve both modes. The queue holds up to 185 future blocks. Each new transaction requires at least 174 blocks at the readiness check. The foreground returns to the loop between attempts so ordinary file service can replenish the queue.
+| Change while the reserve is active | When it reaches the mixer output |
+| --- | --- |
+| Master gain, including mute | Next output block after the mixer receives the change |
+| Beeper and Talkie | Read live on each output block, with their own synthesis timing |
+| WAV starts, stops, fades and per-player volume | After already queued audio, up to 155 blocks or about 155 ms of added delay |
+
+A callback renders 44 samples in about 1 ms of **audio time**. The SD operation can still block foreground commands. DMA and the output hardware add their own delay. WAV player positions can run ahead of the sound. Leave the reserve off for reactive saber actions.
+
+The mixer queues the lossless signed 19-bit sum of the seven WAV inputs. Each block occupies 105 bytes. The DMA callback can prepare two blocks and emits the oldest. It adds the live inputs and applies compression and master gain exactly once at output. The same 16 KiB of the existing WAV pool holds 156 block positions and the indices, leaving 8 KiB for input at the default setting. Up to 155 future blocks remain after each callback.
+
+Poll `TryLock()` from the main loop. It checks for at least 154 queued blocks and nine more blocks in every active player. It primes the readers in batches and repeats the checks before handing over the lock. A refusal can therefore include card reads. The locked decoder consumes only published cache data. Return to the main loop after refusal so the players can refill.
 
 Example for a mounted volume and an open, checked file, with ownership retained by the same foreground transfer. Call `Begin()` once while stable WAVs are playing. If it returns false, defer the transfer. When it succeeds use a poll function like this for each already prepared, aligned 4 KiB chunk. Put the example in a header included after the audio declarations so Arduino does not generate a prototype ahead of the enum.
 
@@ -82,3 +92,5 @@ Use a backed-up test volume and unused filenames. Keep the original firmware, se
 3. Edit volume repeatedly during playback and once with storage locked. Expect no write until idle, then one new valid generation. Remount and verify the restored volume. Repeat for the alternate slot, revert an edit and test unavailable media. Simulate short reads, write, seek, flush and close errors. Check the last good copy and ensure the main loop does not continuously retry.
 4. Repeat with three through seven distinct WAV files and stagger the starts. Stop five of seven players, then immediately acquire the lock. Check the remaining pair recovers the larger slices with no stale samples. Restart the other five and verify offsets and byte order. Repeat at 16, 20, 22 and 24 KiB in simulation, then with fixed slots and caching disabled.
 5. On a backed-up card, repeat the sustained writes with files longer than each test. Exclude runs that reach EOF. For a stress comparison add two foreground waits per pass with interrupts enabled, using 20 ms at seven voices, 45 ms at four and 120 ms at two. Record misses separately from runs without injected waits. Repeat on other supported media, including fragmented files and physical SPI boards. Verify contents before deleting only test files, then recheck the volume and restore the board.
+6. While the queue is full, mute master gain for one block. Require zero samples throughout that block and normal output on the next one. Check for a second unintended mute when the queue drains. Compare beeps, speech, changing gain, partial reads and full-scale sums with direct playback. Change one WAV voice alone and count the queued blocks that play before its change.
+7. Run seven simultaneous 44.1 kHz mono files with ordinary growth, overwrite and a reopened reserved file. Add separate pairs of 138.55 and 155 ms waits with interrupts enabled. Verify every remounted file, decoder continuity and the order of queued sums. Record admission delays, callback timing and failures separately. Test cancellation, media removal and holds beyond capacity in simulation.
