@@ -69,29 +69,46 @@ class WavFileReader {
 #else
     DOSFSBufferedReader<WAV_READ_AHEAD_BYTES> reader;
 #endif
-    bool busy = false;
+#ifdef DOSFS_BUFFERED_READER_IS_OPEN
+    bool busy() const { return reader.isOpen(); }
+#else
+    bool claimed = false;
+    bool busy() const { return claimed; }
+#endif
   };
   static Slot slots_[WAV_READ_AHEAD_FILES];
 #ifdef PROFFIE_WAV_SHARED_POOL
   alignas(4) static uint8_t pool_[WAV_READ_AHEAD_POOL_BYTES];
-  static bool resize_pending_;
+  enum : uint8_t { pending = 1, reserved = 2, draining = 4 };
+  static uint8_t layout_;
+  static uint8_t Layout() { return __atomic_load_n(&layout_, __ATOMIC_ACQUIRE); }
+#if WAV_READ_AHEAD_POOL_BYTES >= 24576 && !defined(ENABLE_I2S_OUT) && !defined(ENABLE_SPDIF_OUT) && !defined(FILTER_CUTOFF_FREQUENCY)
+#define PROFFIE_WAV_WRITE_RESERVE
+  friend class AudioWriteReserve;
+  static constexpr unsigned reserve_bytes = 16384;
+#else
+  static constexpr unsigned reserve_bytes = 0;
+#endif
 
   // bind() preserves the logical cursor. Do not change the layout during
   // prefetch, cache-only service or foreground close.
-  static void Redistribute() {
-    resize_pending_ = false;
+  static void Redistribute(unsigned keep = 0) {
+    // The last output interrupt may return the reserve during this pass.
+    // In that case pending stays set and the next pass restores full slices.
+    uint8_t layout = __atomic_fetch_and(&layout_, uint8_t(~pending), __ATOMIC_ACQ_REL);
+    if (layout & reserved) keep = reserve_bytes;
     unsigned active = 0;
-    for (auto& slot : slots_) active += slot.busy;
+    for (auto& slot : slots_) active += slot.busy();
     // Leave room for a second voice without disturbing the first one.
     const unsigned shares = std::max(active, 2u);
-    constexpr unsigned sectors = WAV_READ_AHEAD_POOL_BYTES / 512;
+    const unsigned sectors = (WAV_READ_AHEAD_POOL_BYTES - keep) / 512;
     const unsigned base = sectors / shares, extra = sectors % shares;
     unsigned index = 0, offset = 0;
     for (auto& slot : slots_) {
-      if (!slot.busy) continue;
+      if (!slot.busy()) continue;
       // Either half is valid for a lone survivor. Retaining the second
       // half saves a seek when the first voice stops or changes effects.
-      if (active == 1 && base && slot.reader.capacity() >= base * 512) return;
+      if (!keep && active == 1 && base && slot.reader.capacity() >= base * 512) return;
       const unsigned bytes = (base + (index < extra)) * 512;
       slot.reader.bind(pool_ + offset, bytes);
       offset += bytes;
@@ -113,12 +130,11 @@ public:
     Close();
     if (!LSFS::IsMounted()) return false;
     for (auto& slot : slots_) {
-      if (slot.busy) continue;
-      slot.busy = true;
-      if (!slot.reader.open(name)) {
-        slot.busy = false;
-        return false;
-      }
+      if (slot.busy()) continue;
+      if (!slot.reader.open(name)) return false;
+#ifndef DOSFS_BUFFERED_READER_IS_OPEN
+      slot.claimed = true;
+#endif
       slot_ = &slot;
 #ifdef PROFFIE_WAV_SHARED_POOL
       Redistribute();
@@ -135,9 +151,11 @@ public:
     Slot* slot = slot_;
     slot_ = nullptr;
     slot->reader.close();
-    slot->busy = false;
+#ifndef DOSFS_BUFFERED_READER_IS_OPEN
+    slot->claimed = false;
+#endif
 #ifdef PROFFIE_WAV_SHARED_POOL
-    resize_pending_ = true;
+    __atomic_fetch_or(&layout_, pending, __ATOMIC_RELEASE);
 #endif
     seek_failed_ = false;
   }
@@ -155,7 +173,7 @@ public:
   // A close can free space while other voices still have buffered samples.
   // Reclaim it on normal reads or before enabling interrupt cache service.
   static void PrepareCache() {
-    if (resize_pending_) Redistribute();
+    if (Layout() & pending) Redistribute();
   }
 #endif
 
@@ -221,7 +239,7 @@ public:
 WavFileReader::Slot WavFileReader::slots_[WAV_READ_AHEAD_FILES];
 #ifdef PROFFIE_WAV_SHARED_POOL
 alignas(4) uint8_t WavFileReader::pool_[WAV_READ_AHEAD_POOL_BYTES];
-bool WavFileReader::resize_pending_ = false;
+uint8_t WavFileReader::layout_ = 0;
 #endif
 
 #else

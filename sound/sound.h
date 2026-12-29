@@ -9,6 +9,14 @@
 #include "waveform_sampler.h"
 #include "audiostream.h"
 #include "dynamic_mixer.h"
+#if defined(ARDUINO_ARCH_STM32L4) && defined(ENABLE_SD)
+#include "wav_file_reader.h"
+#ifdef PROFFIE_WAV_WRITE_RESERVE
+static int ReadReservedAudio(int16_t*);
+static void ResetReservedAudio();
+static bool RenderingAhead();
+#endif
+#endif
 #include "dac.h"
 #include "beeper.h"
 #include "talkie.h"
@@ -26,6 +34,7 @@ size_t WhatUnit(class BufferedWavPlayer* player);
 #include "buffered_wav_player.h"
 
 BufferedWavPlayer wav_players[NUM_WAV_PLAYERS];
+#include "audio_write_reserve.h"
 RefPtr<BufferedWavPlayer> track_player_;
 
 RefPtr<BufferedWavPlayer> GetFreeWavPlayer()  {

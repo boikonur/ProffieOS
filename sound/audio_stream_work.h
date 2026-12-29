@@ -160,6 +160,12 @@ private:
     // AudioStreamWork instances.
     int i;
     for (i = 0; i < 50; i++) {
+#ifdef PROFFIE_WAV_WRITE_RESERVE
+      // The mixer can run twice per callback while it builds a reserve.
+      // Yield to queued timer work during long catch-up refills. The next
+      // DMA callback schedules another pass even on a cache miss.
+      if (i == 3 && RenderingAhead()) break;
+#endif
       size_t max_space = 0;
       for (AudioStreamWork *d = data_streams; d; d=d->next_) {
 	size_t space = d->space_available();
