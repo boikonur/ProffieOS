@@ -50,6 +50,13 @@ public:
 
 #else
   static void scheduleFillBuffer() {
+#ifdef ARDUINO_ARCH_STM32L4
+    if (fill_buffers_pending_.cas(false, true) &&
+        !armv7m_pendsv_enqueue((armv7m_pendsv_routine_t)ProcessAudioStreams, NULL, 0)) {
+      // The queue was full. Let the next audio callback request a refill.
+      fill_buffers_pending_.set(false);
+    }
+#else
     bool enqueue = false;
     noInterrupts();
     if (!fill_buffers_pending_.get()) {
@@ -60,19 +67,34 @@ public:
     if (enqueue) {
 #ifdef TEENSYDUINO
       NVIC_TRIGGER_IRQ(IRQ_WAV);
-#elif defined(ARDUINO_ARCH_STM32L4)
-      armv7m_pendsv_enqueue((armv7m_pendsv_routine_t)ProcessAudioStreams, NULL, 0);
-#else
-      // TODO
-#endif    
+#endif
     }
+#endif
   }
 #endif  // ESP32
 
   static void LockSD(bool locked) {
-//    scheduleFillBuffer();
-    sd_locked += locked ? 1 : -1;
-    if (locked) MountSDCard();
+    if (locked) {
+      sd_locked += 1;
+      MountSDCard();
+#ifdef ARDUINO_ARCH_STM32L4
+      // Only a foreground transaction can be preempted by PendSV. Keep
+      // mount/unmount and nested ownership changes outside this window.
+      if (sd_locked.get() == 1 && !__get_IPSR()) {
+        cache_service_.set(true);
+        for (AudioStreamWork *d = data_streams; d; d = d->next_)
+          d->PrepareForLock();
+      }
+#endif
+    } else {
+#ifdef ARDUINO_ARCH_STM32L4
+      if (sd_locked.get() == 1) cache_service_.set(false);
+#endif
+      sd_locked -= 1;
+#ifdef ARDUINO_ARCH_STM32L4
+      if (!sd_locked.get()) scheduleFillBuffer();
+#endif
+    }
   }
 
   static void LockSD_nomount(bool locked) {
@@ -92,6 +114,10 @@ public:
     return false;
   }
 protected:
+#ifdef ARDUINO_ARCH_STM32L4
+  virtual void PrepareForLock() {}
+  virtual void FillFromCache() {}
+#endif
   virtual bool FillBuffer() = 0;
   virtual bool IsActive() { return false; }
   virtual void CloseFiles() = 0;
@@ -101,6 +127,14 @@ private:
   static void ProcessAudioStreams() {
     ScopedCycleCounter cc(wav_interrupt_cycles);
     if (sd_locked.get()) {
+#ifdef ARDUINO_ARCH_STM32L4
+      if (sd_locked.get() == 1 && cache_service_.get()) {
+        // Never call a filesystem-backed FillBuffer here. Only consumers
+        // with a strictly memory-only implementation can make progress.
+        for (AudioStreamWork *d = data_streams; d; d = d->next_)
+          d->FillFromCache();
+      }
+#endif
       fill_buffers_pending_.set(false);
       return;
     }
@@ -136,11 +170,17 @@ private:
     fill_buffers_pending_.set(false);
   }
 
+#ifdef ARDUINO_ARCH_STM32L4
+  static POAtomic<bool> cache_service_;
+#endif
   static POAtomic<uint32_t> sd_locked;
   static POAtomic<bool> fill_buffers_pending_;
   AudioStreamWork* next_;
 };
 
+#ifdef ARDUINO_ARCH_STM32L4
+POAtomic<bool> AudioStreamWork::cache_service_(false);
+#endif
 POAtomic<uint32_t> AudioStreamWork::sd_locked (false);
 POAtomic<bool> AudioStreamWork::fill_buffers_pending_(false);
 #define LOCK_SD(X) AudioStreamWork::LockSD(X)
