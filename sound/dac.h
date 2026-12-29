@@ -648,7 +648,12 @@ private:
 
 #ifdef DAC_GET_FLOATS
     float data[AUDIO_BUFFER_SIZE];
-#else    
+#elif defined(PROFFIE_WAV_WRITE_RESERVE) && defined(USE_I2S) && CHANNELS == 1
+    // Native mono already has the final sample format. The DMA engine is
+    // reading the other half. Reuse this half for the 44-sample block
+    // instead of reserving a second copy on the interrupt stack.
+    int16_t* data = dest;
+#else
     int16_t data[AUDIO_BUFFER_SIZE];
 #endif    
     int n = 0;
