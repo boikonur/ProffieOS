@@ -422,6 +422,7 @@ public:
   uint32_t global_card_ = 0;
   uint32_t global_volume_ = 0;
   bool global_card_bound_ = false;
+  bool global_slots_ready_ = false;
   bool global_mount_failed_ = false;
   bool global_save_failed_ = false;
 #endif
@@ -429,8 +430,10 @@ public:
   void PollSaveColorChange() {
 #ifdef PROFFIEOS_DEFERRED_SAVES
     if (!GlobalSaveDestination()) return;
-    GlobalSettings state = CurrentGlobalSettings();
-    if (GlobalSavePending() || state != saved_global_state) global_save_.queue(state);
+    if (global_slots_ready_) {
+      GlobalSettings state = CurrentGlobalSettings();
+      if (GlobalSavePending() || state != saved_global_state) global_save_.queue(state);
+    }
     if (GlobalSaveBusy() || AudioStreamWork::sd_is_locked()) return;
     SaveColorChangeIfNeeded();
     ServiceGlobalSave(false);
@@ -813,12 +816,12 @@ public:
 #ifdef PROFFIEOS_DEFERRED_SAVES
     // A blade rescan can reload global settings before a waiting save.
     if (GlobalSavePending()) return;
-#endif
-    saved_global_state.ReadINIFromDir(NULL, "global");
-#ifdef PROFFIEOS_DEFERRED_SAVES
+    saved_global_state.ReadINIFromDir(NULL, "global", &global_slots_ready_);
     global_card_bound_ = LSFS::IsMounted() && dosfs_volume.state == DOSFS_VOLUME_STATE_MOUNTED;
     global_card_ = dosfs_volume.product;
     global_volume_ = dosfs_volume.serial;
+#else
+    saved_global_state.ReadINIFromDir(NULL, "global");
 #endif
 
 #ifdef SAVE_CLASH_THRESHOLD
@@ -852,7 +855,7 @@ public:
   void SaveGlobalState() {
 #if defined(SAVE_VOLUME) || defined(SAVE_BLADE_DIMMING) || defined(SAVE_CLASH_THRESHOLD)
 #ifdef PROFFIEOS_DEFERRED_SAVES
-    if (!GlobalSaveDestination()) {
+    if (!global_slots_ready_ || !GlobalSaveDestination()) {
       STDERR << "Global settings volume unavailable.\n";
       return;
     }

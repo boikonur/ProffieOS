@@ -563,6 +563,24 @@ public:
     read_error = f.Tell() != 512;
   }
 
+  // Check both slots before selecting a source. If the newest file
+  // couldn't be opened, using an older copy would overwrite the newer one.
+  bool ReadableOrAbsent(const char* dir, const char* basename) {
+    if (f.IsOpen()) return !read_error;
+#ifdef ENABLE_SD
+    PathHelper path(dir, basename, ext == ConfigFileExt::CONFIG_INI ? "ini" : "tmp");
+#ifdef ARDUINO_ARCH_STM32L4
+    unsigned char attr;
+    int status = f_getattr(path, &attr);
+    return status == F_ERR_NOTFOUND || status == F_ERR_INVALIDDIR;
+#else
+    return !LSFS::Exists(path);
+#endif
+#else
+    return false;
+#endif
+  }
+
   bool validHeader() const {
     return header.magic == 0xFF1E5AFE;
   }
@@ -611,6 +629,10 @@ public:
     }
   }
   
+  bool ReadableOrAbsent(const char* dir, const char* basename) {
+    return ini.ReadableOrAbsent(dir, basename) && tmp.ReadableOrAbsent(dir, basename);
+  }
+
   void Close() {
     ini.f.Close();
     tmp.f.Close();

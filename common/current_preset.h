@@ -362,20 +362,6 @@ public:
   }
 
 #ifdef ENABLE_SD
-  // Check both slots before selecting a source. If the newest file
-  // couldn't be opened, using an older copy would overwrite the newer one.
-  bool ReadableOrAbsent(FileValidator& slot) {
-    if (slot.f.IsOpen()) return !slot.read_error;
-    PathHelper path(GetSaveDir(), "presets", slot.ext == ConfigFileExt::CONFIG_INI ? "ini" : "tmp");
-#ifdef ARDUINO_ARCH_STM32L4
-    unsigned char attr;
-    int status = f_getattr(path, &attr);
-    return status == F_ERR_NOTFOUND || status == F_ERR_INVALIDDIR;
-#else
-    return !LSFS::Exists(path);
-#endif
-  }
-
   // Only initialize missing slots or an earlier installation. An
   // unreadable header isn't evidence that the file can be replaced.
   bool CanInitializePresetFile(FileValidator& slot) {
@@ -402,7 +388,7 @@ public:
     DOVALIDATE(*this);
     for (int attempt = 0; attempt < 2; ++attempt) {
       FileSelector fs(GetSaveDir(), "presets");
-      if (!ReadableOrAbsent(fs.ini) || !ReadableOrAbsent(fs.tmp)) break;
+      if (!fs.ReadableOrAbsent(GetSaveDir(), "presets")) break;
       // Revalidate the source even if the last read cached its slot.
       FileReader *f = OpenPresets(&fs, true);
       if (fs.ini.read_error || fs.tmp.read_error) break;

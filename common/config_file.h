@@ -244,13 +244,16 @@ struct ConfigFile {
     }
     return true;
   }
-  ReadStatus ReadINIFromDir(const char *dir, const char* basename) {
+  ReadStatus ReadINIFromDir(const char *dir, const char* basename, bool* safe_to_save = nullptr) {
     SetVariable("=", 0.0);
     LOCK_SD(true);
     FileSelector fs(dir, basename);
     bool success = TryValidator(fs.a) || TryValidator(fs.b);
     if (!success) success = TryPlain(&fs.ini);
     if (!success) success = TryPlain(&fs.tmp);
+    // Fallback values are useful even if a slot could not be read, but
+    // alternating over that slot could destroy a newer complete save.
+    if (safe_to_save) *safe_to_save = fs.ReadableOrAbsent(dir, basename);
     fs.Close();
     LOCK_SD(false);
     return success ? ReadStatus::READ_END : ReadStatus::READ_FAIL;
