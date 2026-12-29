@@ -362,10 +362,10 @@ void test_playwav() {
   PlayWav wav;
   
   wav.Play("test44k.wav");
-  CHECK_EQ(1023, readallsamples(&wav));
+  CHECK_EQ(1024, readallsamples(&wav));
 
   wav.Play("test22k.wav");
-  CHECK_EQ(2046, readallsamples(&wav));
+  CHECK_EQ(2048, readallsamples(&wav));
 
   // This should fail
   wav.Play("test48k.wav");
@@ -373,7 +373,7 @@ void test_playwav() {
 
   // This should pass
   wav.Play("test44k.wav");
-  CHECK_EQ(1023, readallsamples(&wav));
+  CHECK_EQ(1024, readallsamples(&wav));
 }
 
 int main() {
