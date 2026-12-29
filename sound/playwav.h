@@ -206,6 +206,17 @@ private:
     else AbortDecodeBytes("Unsupported sample size.");
   }
 
+  // RIFF chunk lengths exclude the alignment byte. Accept unpadded data
+  // at EOF, and check the whole skip before adding offsets or seeking.
+  bool SkipChunk(uint32_t bytes) {
+    const uint32_t pos = file_.Tell();
+    const uint32_t size = file_.FileSize();
+    if (pos > size || bytes > size - pos) return false;
+    if (bytes < size - pos) bytes += (pos + bytes) & 1;
+    if (bytes) file_.Skip(bytes);
+    return file_.Tell() == pos + bytes;
+  }
+
   int ReadFile(int n) {
     SCOPED_PROFILER();
     return file_.Read(buffer + 8, n);
@@ -248,6 +259,7 @@ private:
         YIELD();
         old_file_id_ = new_file_id_;
       }
+      sample_bytes_.set(0);
       wav_ = endswith(".wav", filename_);
       if (wav_) {
         if (ReadFile(12) != 12) {
@@ -269,7 +281,7 @@ private:
 
           len_ = header(1);
           if (header(0) != 0x20746D66) {  // 'fmt '
-            file_.Skip(len_);
+            if (!SkipChunk(len_)) goto fail;
             continue;
           }
           if (len_ < 16) {
@@ -283,7 +295,7 @@ private:
           default_output->println("Read failed.");
           goto fail;
         }
-        if (len_ > 16) file_.Skip(len_ - 16);
+        if (len_ > 16 && !SkipChunk(len_ - 16)) goto fail;
         if ((header(0) & 0xffff) != 1) {
           default_output->println("Wrong format.");
           goto fail;
@@ -322,20 +334,24 @@ private:
 #if PROFFIE_WAV_READ_AHEAD
           if (file_.Failed()) goto fail;
 #endif
+          if ((file_.Tell() & 1) && !SkipChunk(0)) goto fail;
           if (file_.Tell() == file_.FileSize()) break;
           if (ReadFile(8) != 8) goto fail;
           len_ = header(1);
           if (header(0) != 0x61746164) {
-            file_.Skip(len_);
+            if (!SkipChunk(len_)) goto fail;
             continue;
           }
         } else {
           if (file_.Tell() >= file_.FileSize()) break;
           len_ = file_.FileSize() - file_.Tell();
         }
+        if (!len_) continue;
+        // A looping file needs at least one complete frame to make progress.
+        if (len_ < channels_ * bits_ / 8) goto fail;
         sample_bytes_.set(len_);
 
-        if (len_ && start_ != 0.0) {
+        if (start_ != 0.0) {
           int samples = Fmod(start_, length()) * rate_;
           int bytes_to_skip = samples * channels_ * bits_ / 8;
           file_.Skip(bytes_to_skip);
@@ -398,7 +414,9 @@ private:
         YIELD();
       }
 
-      // EOF;
+      // A looping file without any data must not rewind indefinitely
+      // in this invocation of the decoder.
+      if (!sample_bytes_.get()) goto fail;
       run_.set(false);
       continue;
 
@@ -438,7 +456,8 @@ public:
     to_read_ = to_read;
     loop();
 #ifdef PROFFIE_WAV_CACHE_SERVICE
-    if (cache_only_ && !run_.get()) {
+    if (!run_.get() && !effect_.get()) {
+      if (!cache_only_) file_.ReleaseIdleCache();
       // A stop while decoding must win over the coroutine's next yield.
       state_machine_.reset_state_machine();
       written_ = num_samples_ = 0;
@@ -449,6 +468,11 @@ public:
   }
 
   bool eof() const override {
+#ifdef PROFFIE_WAV_CACHE_SERVICE
+    // A DMA stop can race a RAM-only refill. Leave the producer eligible
+    // for one unlocked pass so idle file handles can be released.
+    if (cache_only_) return false;
+#endif
     return !run_.get();
   }
 
