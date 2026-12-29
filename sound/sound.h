@@ -190,6 +190,7 @@ void SaySDCheckError(int error) {
 #endif
 }
 
+#include "../common/background_sd_write.h"
 #include "../common/config_file.h"
 #include "hybrid_font.h"
 
