@@ -10,7 +10,11 @@ Proffie OS supports:
 - :fire: Driving Segmented LED strips
 - :fire: Quad/Tri LED stars.
 
-### Getting started  
+### SD playback on Proffieboards
+
+This branch adds [WAV read-ahead and deferred settings](SD_AUDIO.md). See the guide for the matching board core, memory costs, configuration and manual checks.
+
+### Getting started
 * ProffieOS Documentation: https://pod.hubbe.net/
 * ProffieOS: https://fredrik.hubbe.net/lightsaber/proffieos.html
 * Proffieboard v1.5: https://fredrik.hubbe.net/lightsaber/v4
