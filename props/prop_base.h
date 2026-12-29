@@ -389,7 +389,7 @@ public:
   }
 
   bool GlobalSaveBusy() {
-    return AmplifierIsActive() || AudioStreamWork::SDActive() || AvoidIdleSDAccess() ||
+    return BackgroundSDWriteBusy() ||
            (!LSFS::IsMounted() && (!LSFS::CanMount() || global_mount_failed_));
   }
 
@@ -401,7 +401,12 @@ public:
                          [this, explicit_save](const GlobalSettings& state) {
       // A change can be undone during playback. Do not write the stale value.
       if (!explicit_save && !(state != saved_global_state)) return true;
-      LOCK_SD(true);
+      if (!explicit_save && LSFS::IsMounted()) {
+        if (!TryLockSDForBackgroundWrite()) return false;
+      } else {
+        // Preserve explicit saves and the existing checked remount path.
+        LOCK_SD(true);
+      }
       bool ok = false;
       // If the card disappeared, wait for a normal remount or an explicit
       // save instead of initiating a blocking mount on every loop.
