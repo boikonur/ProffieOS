@@ -1,6 +1,6 @@
 # SD playback and settings
 
-Use this 8.10 branch with the [matching board core](https://github.com/boikonur/arduino-proffieboard/tree/29348251c04464b632ad65e1913c43764f825856). Rebuild the sketch with your own configuration. No card model, speed-class setting, preformatted scratch area or change to the on-card file format is required. The filesystem and transport still determine which cards and formats can mount.
+Use this 8.10 branch with the [matching board core](https://github.com/boikonur/arduino-proffieboard/tree/bf35bb7362a969cd7708a93bae7901b344c5bb60). Rebuild the sketch with your own configuration. No card model, speed-class setting, preformatted scratch area or change to the on-card file format is required. The filesystem and transport still determine which cards and formats can mount.
 
 ## Playback
 
@@ -20,6 +20,38 @@ Open files share the pool in whole 512-byte sectors. With one file, half stays a
 These times describe the input bytes in a **full** slice. Stereo halves them. Less data can be available, and a card can stall longer. Opening another file or crossing a loop boundary can require unlocked service. Count shortfalls on each voice independently, even when the mixed output sounds continuous.
 
 During an outer foreground SD lock, read-ahead gives each active voice a turn before making another pass. A pass issues at most one read of up to 2 KiB per voice. Large slices batch refills to reduce competition with the writer. PendSV decodes published bytes while the foreground owns storage. A miss waits for unlock. File operations stay out of the locked decoder.
+
+## Choosing a write policy
+
+Prefer `TryLockSDForBackgroundWrite()` for work that can wait for silence. On STM32L4 with audio and SD, it refuses busy, unmounted or USB-owned storage. On refusal keep the data and offset unchanged and return to the main loop. A successful call owns one lock. Check the target volume, write and check the result, then release with `LOCK_SD(false)` even on failure. Automatic global saves use this guard on mounted cards.
+
+### Sustained transfers with stable audio
+
+The optional `AudioWriteReserve` API supports V3 with a shared pool of at least 24 KiB and the native 16-bit mono mixer output. It does not change ordinary foreground locks or the timing of interactive effects outside a transfer. Enable it **only during stable playback** where up to about 185 ms of added control, fade and sound latency is acceptable. The player position and mix levels then describe audio ahead of the speaker. Do not select this mode for reactive saber actions. Separate line outputs and floating-point filters retain normal playback.
+
+The DMA callback mixes up to two blocks of 44 samples and plays the oldest. It borrows 16 KiB from the existing input pool, leaving 8 KiB for the WAV readers at the default setting. The same callback and player rings serve both modes. The queue holds up to 185 future blocks. Each new transaction requires at least 174 blocks at the readiness check. The foreground returns to the loop between attempts so ordinary file service can replenish the queue.
+
+Example for a mounted volume and an open, checked file, with ownership retained by the same foreground transfer. Call `Begin()` once while stable WAVs are playing. If it returns false, defer the transfer. When it succeeds use a poll function like this for each already prepared, aligned 4 KiB chunk.
+
+```cpp
+#if defined(PROFFIE_WAV_WRITE_RESERVE) && defined(DOSFS_HAS_WAIT_WRITE)
+enum class ChunkResult { RetryLater, Done, Failed };
+ChunkResult PollWrite(F_FILE* file, const uint8_t* bytes) {
+  if (!AudioWriteReserve::TryLock()) return ChunkResult::RetryLater;
+  long n = f_write(bytes, 1, 4096, file);
+  int status = f_wait_write(file);
+  LOCK_SD(false);
+  return n == 4096 && status == F_NO_ERROR
+      ? ChunkResult::Done : ChunkResult::Failed;
+}
+#endif
+```
+
+Advance only on success. A short write may have changed the file. Stop and inspect it instead of blindly resending the chunk. The matching core's `f_wait_write` collects deferred device status while the writer still owns storage. It does not flush partial sectors or directory changes. Handle file creation, reservation, flush and close separately and check all results. Use the same admission rule for the final transaction or finish at idle.
+
+Bound the total wait for a chunk. Cancel or defer on timeout, card change or EOF. Keep servicing audio with interrupts enabled. Call `AudioWriteReserve::End()` once on **every** exit after a successful start, including errors. It drains queued blocks asynchronously. `Active()` stays true until the last block or shutdown. Do not reuse the output for another transaction during the drain.
+
+This is independent of make and speed class. A card that cannot sustain the reads may never become ready. A single stall longer than the available reserve can still cause a shortfall. Seven mono WAV readers cannot keep seven separate 139 ms input histories in 24 KiB. Their combined output fits because it contains just one sample per output time.
 
 ## Configuration
 
