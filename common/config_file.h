@@ -161,7 +161,7 @@ struct ConfigFile {
     }
   }
 
-  void WriteToDir(const char* dir, const char* basename, ConfigFileExt ext) {
+  bool WriteToDir(const char* dir, const char* basename, ConfigFileExt ext) {
     PathHelper full_name(dir, basename, ext == ConfigFileExt::CONFIG_INI ? "ini" : "tmp");
     LOCK_SD(true);
     BufferedFileWriter out(full_name);
@@ -169,24 +169,26 @@ struct ConfigFile {
     BufferedSaveVariableOP op(out);
     iterateVariables_internal(&op);
     out.write_key_value("end", "1");
-    out.Close(++iteration_);
+    bool saved = out.Close(iteration_ + 1);
+    if (saved) {
+      ++iteration_;
+      read_from_ext_ = ext;
+    }
     LOCK_SD(false);
+    return saved;
   }
 
   ConfigFileExt read_from_ext_ = ConfigFileExt::CONFIG_UNKNOWN;
   uint32_t iteration_ = 0;
   
-  void WriteToDir(const char* dir, const char* basename) {
-    if (read_from_ext_ == ConfigFileExt::CONFIG_INI) {
-      read_from_ext_ = ConfigFileExt::CONFIG_TMP;
-    } else {
-      read_from_ext_ = ConfigFileExt::CONFIG_INI;
-    }
-    WriteToDir(dir, basename, read_from_ext_);
+  bool WriteToDir(const char* dir, const char* basename) {
+    ConfigFileExt target = read_from_ext_ == ConfigFileExt::CONFIG_INI ?
+      ConfigFileExt::CONFIG_TMP : ConfigFileExt::CONFIG_INI;
+    return WriteToDir(dir, basename, target);
   }
 
-  void WriteToRootDir(const char* basename) { WriteToDir(NULL, basename); }
-  void WriteToSaveDir(const char* basename) { WriteToDir(GetSaveDir(), basename); }
+  bool WriteToRootDir(const char* basename) { return WriteToDir(NULL, basename); }
+  bool WriteToSaveDir(const char* basename) { return WriteToDir(GetSaveDir(), basename); }
 
   void Print(const char* variable) {
     ConfigFile::PrintVariableOP op(variable);
@@ -242,13 +244,16 @@ struct ConfigFile {
     }
     return true;
   }
-  ReadStatus ReadINIFromDir(const char *dir, const char* basename) {
+  ReadStatus ReadINIFromDir(const char *dir, const char* basename, bool* safe_to_save = nullptr) {
     SetVariable("=", 0.0);
     LOCK_SD(true);
     FileSelector fs(dir, basename);
     bool success = TryValidator(fs.a) || TryValidator(fs.b);
     if (!success) success = TryPlain(&fs.ini);
     if (!success) success = TryPlain(&fs.tmp);
+    // Fallback values are useful even if a slot could not be read, but
+    // alternating over that slot could destroy a newer complete save.
+    if (safe_to_save) *safe_to_save = fs.ReadableOrAbsent(dir, basename);
     fs.Close();
     LOCK_SD(false);
     return success ? ReadStatus::READ_END : ReadStatus::READ_FAIL;
