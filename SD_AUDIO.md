@@ -1,6 +1,6 @@
 # SD playback and settings
 
-Use this 8.10 branch with the [matching board core](https://github.com/boikonur/arduino-proffieboard/tree/bf35bb7362a969cd7708a93bae7901b344c5bb60). Rebuild the sketch with your own configuration. No card model, speed-class setting, preformatted scratch area or change to the on-card file format is required. The filesystem and transport still determine which cards and formats can mount.
+Use this 8.10 branch with the [matching board core](https://github.com/boikonur/arduino-proffieboard/tree/02941c2947f0e14e2c4f688a951f2d74a0c49af6). Rebuild the sketch with your own configuration. No card model, speed-class setting, preformatted scratch area or change to the on-card file format is required. The filesystem and transport still determine which cards and formats can mount.
 
 ## Playback
 
@@ -33,31 +33,43 @@ Use `AudioWriteReserve` on V3 **only for stable WAV playback**. It needs a share
 | --- | --- |
 | Master gain, including mute | Next output block after the mixer receives the change |
 | Beeper and Talkie | Read live on each output block, with their own synthesis timing |
-| WAV starts, stops, fades and per-player volume | After already queued audio, up to 155 blocks or about 155 ms of added delay |
+| WAV starts, stops, fades and per-player volume | After already queued audio, up to 151 blocks (150.7 ms) for native mono with the matching core, otherwise up to 155 blocks (154.65 ms) |
 
 A callback renders 44 samples in about 1 ms of **audio time**. The SD operation can still block foreground commands. DMA and the output hardware add their own delay. WAV player positions can run ahead of the sound. Leave the reserve off for reactive saber actions.
 
-The mixer queues the lossless signed 19-bit sum of the seven WAV inputs. Each block occupies 105 bytes. The DMA callback can prepare two blocks and emits the oldest. It adds the live inputs and applies compression and master gain exactly once at output. The same 16 KiB of the existing WAV pool holds 156 block positions and the indices, leaving 8 KiB for input at the default setting. Up to 155 future blocks remain after each callback.
+The mixer queues the lossless signed 19-bit sum of the seven WAV inputs. Each 44-sample block occupies 105 bytes. The DMA callback can prepare two blocks and emits the oldest. It adds the live inputs and applies compression and master gain exactly once at output. The same 16 KiB of the existing WAV pool holds 156 block positions and the indices, leaving 8 KiB for input at the default setting. At `Begin()`, the reserve selects the shorter queue only if all active files are cached 44.1 kHz, 16-bit mono PCM and the core exposes `cachedBytes()`. Other formats and earlier reserve-capable cores retain the 155-block limit.
 
-Poll `TryLock()` from the main loop. It checks for at least 154 queued blocks and nine more blocks in every active player. It primes the readers in batches and repeats the checks before handing over the lock. A refusal can therefore include card reads. The locked decoder consumes only published cache data. Return to the main loop after refusal so the players can refill.
+Poll `TryLock()` from the main loop. It needs nine blocks in every active player and at least 150 future blocks (154 on the longer queue). It primes the readers in batches and repeats the checks. The shorter queue also counts playable samples in the decoder and published input per voice. Each voice needs 167 blocks of total coverage before the first chunk and 168 before the second. At most three may have fewer than 171. This leaves time to refill readers after a long hold. A refusal can therefore include card reads. The locked decoder consumes only published cache data. Return to the main loop after refusal so the players can refill.
 
 Example for a mounted volume and an open, checked file, with ownership retained by the same foreground transfer. Call `Begin()` once while stable WAVs are playing. If it returns false, defer the transfer. When it succeeds use a poll function like this for each already prepared, aligned 4 KiB chunk. Put the example in a header included after the audio declarations so Arduino does not generate a prototype ahead of the enum.
 
 ```cpp
 #if defined(PROFFIE_WAV_WRITE_RESERVE) && defined(DOSFS_HAS_WAIT_WRITE)
-enum class ChunkResult { RetryLater, Done, Failed };
-ChunkResult PollWrite(F_FILE* file, const uint8_t* bytes) {
+enum class ChunkResult { RetryLater, One, Two, Failed };
+ChunkResult PollWrite(F_FILE* file, const uint8_t* bytes,
+                      const uint8_t* next = nullptr) {
   if (!AudioWriteReserve::TryLock()) return ChunkResult::RetryLater;
   long n = f_write(bytes, 1, 4096, file);
+  bool paired = false;
+#ifdef PROFFIE_WAV_WRITE_COVERAGE
+  if (next && n == 4096 && !f_error(file) && AudioWriteReserve::CanContinue()) {
+    paired = true;
+    n = f_write(next, 1, 4096, file);
+  }
+#endif
   int status = f_wait_write(file);
   LOCK_SD(false);
-  return n == 4096 && status == F_NO_ERROR
-      ? ChunkResult::Done : ChunkResult::Failed;
+  if (n != 4096 || status != F_NO_ERROR) return ChunkResult::Failed;
+  return paired ? ChunkResult::Two : ChunkResult::One;
 }
 #endif
 ```
 
-Advance only on success. A short write may have changed the file. Stop and inspect it instead of blindly resending the chunk. The matching core's `f_wait_write` collects deferred device status while the writer still owns storage. It does not flush partial sectors or directory changes. Handle file creation, reservation, flush and close separately and check all results. Use the same admission rule for the final transaction or finish at idle.
+For forward writes to an existing scratch file, DOSFS accepts `f_open(path, "r+S")`. This lets adjacent requests share a sequential transfer where the file layout and device permit it. Use the same completion checks with ordinary `r+` or exclusive creation (`wx`). A sequential hint does not guarantee physically contiguous space.
+
+Pass `next` only when the adjacent chunk for this file is already in memory. It is optional. No second buffer is allocated by the reserve. Only the foreground owner of a successful `TryLock()` may call `CanContinue()`, once after a successful first write. It checks available audio again without touching the card. Do no other file work under this lock.
+
+Advance by 4 KiB for `One` or 8 KiB for `Two`. Leave the offset unchanged for `RetryLater`. On `Failed`, either chunk may be on disk, even with a short count or delayed error. Stop and verify the file before deciding how to recover. Length alone cannot establish that the data is correct. The matching core's `f_wait_write` collects deferred device status while the writer still owns storage. It does not flush partial sectors or directory changes. Handle file creation, reservation, flush and close separately and check all results. Use the same admission rule for the final transaction or finish at idle.
 
 Bound the total wait for a chunk. Cancel or defer on timeout, card change or EOF. Keep servicing audio with interrupts enabled. Call `AudioWriteReserve::End()` once on **every** exit after a successful start, including errors. It drains queued blocks asynchronously. `Active()` stays true until the last block or shutdown. Do not reuse the output for another transaction during the drain.
 
@@ -94,3 +106,5 @@ Use a backed-up test volume and unused filenames. Keep the original firmware, se
 5. On a backed-up card, repeat the sustained writes with files longer than each test. Exclude runs that reach EOF. For a stress comparison add two foreground waits per pass with interrupts enabled, using 20 ms at seven voices, 45 ms at four and 120 ms at two. Record misses separately from runs without injected waits. Repeat on other supported media, including fragmented files and physical SPI boards. Verify contents before deleting only test files, then recheck the volume and restore the board.
 6. While the queue is full, mute master gain for one block. Require zero samples throughout that block and normal output on the next one. Check for a second unintended mute when the queue drains. Compare beeps, speech, changing gain, partial reads and full-scale sums with direct playback. Change one WAV voice alone and count the queued blocks that play before its change.
 7. Run seven simultaneous 44.1 kHz mono files with ordinary growth, overwrite and a reopened reserved file. Add separate pairs of 138.55 and 155 ms waits with interrupts enabled. Verify every remounted file, decoder continuity and the order of queued sums. Record admission delays, callback timing and failures separately. Test cancellation, media removal and holds beyond capacity in simulation.
+8. Compare single chunks and adjacent pairs at the same clock, size and hold schedule. Log waits, completed bytes, read counts, queue depth, missed samples and total wall time including startup and drain. Compare the full file after remount. Reject nested, unmounted, draining and low-coverage continuations. Inject short and delayed failures on either chunk. Check the caller always waits once, unlocks once and stops on failure.
+9. Vary data offsets, sector tails, active readers and sample rates. Check the short queue starts only with native mono. Compare all seven-input sums, extreme signs, ring wrap, full drain and subsequent playback against direct output. Count failures after unlock and after the reserve drains as well as during a hold. Compare linked RAM and interrupt stack with both supported compilers.

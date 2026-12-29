@@ -79,12 +79,15 @@ class WavFileReader {
   static Slot slots_[WAV_READ_AHEAD_FILES];
 #ifdef PROFFIE_WAV_SHARED_POOL
   alignas(4) static uint8_t pool_[WAV_READ_AHEAD_POOL_BYTES];
-  enum : uint8_t { pending = 1, reserved = 2, draining = 4 };
+  enum : uint8_t { pending = 1, reserved = 2, draining = 4, compact = 8 };
   static uint8_t layout_;
   static uint8_t Layout() { return __atomic_load_n(&layout_, __ATOMIC_ACQUIRE); }
 #if WAV_READ_AHEAD_POOL_BYTES >= 24576 && !defined(ENABLE_I2S_OUT) && !defined(ENABLE_SPDIF_OUT) && !defined(FILTER_CUTOFF_FREQUENCY)
 #define PROFFIE_WAV_WRITE_RESERVE
   friend class AudioWriteReserve;
+#ifdef DOSFS_BUFFERED_READER_CACHED_BYTES
+#define PROFFIE_WAV_WRITE_COVERAGE
+#endif
   static constexpr unsigned reserve_bytes = 16384;
 #else
   static constexpr unsigned reserve_bytes = 0;
@@ -189,6 +192,17 @@ public:
   }
 
 #ifdef DOSFS_BUFFERED_READER_PREFETCH
+#ifdef PROFFIE_WAV_WRITE_COVERAGE
+  unsigned CachedBytes(size_t remaining) const {
+    if (!slot_ || seek_failed_) return 0;
+    const auto& reader = slot_->reader;
+    const unsigned cached = reader.cachedBytes();
+    if (cached >= remaining) return remaining;
+    // A truncated chunk can end mid-sector. ReadCached cannot supply
+    // a partial request, so count through the last full boundary only.
+    return cached - std::min(cached, unsigned((reader.position() + cached) & 511));
+  }
+#endif
   bool CanReadCached() const { return slot_ != nullptr; }
   int ReadCached(uint8_t* dst, int n) {
     if (!slot_ || seek_failed_ || n <= 0) return 0;
@@ -211,6 +225,14 @@ public:
     const size_t bytes = slot_->reader.capacity();
     // A long mixed reserve can cover refilling two sectors together.
     // Avoid a separate card transaction for each voice on every sector.
+#ifdef PROFFIE_WAV_WRITE_COVERAGE
+    // In compact mode small windows fit into one read. Wait
+    // until empty so the write path need not alternate files as often.
+    if ((Layout() & compact) && bytes <= 2048) {
+      slot_->reader.prefetch(bytes);
+      return;
+    }
+#endif
     const bool paired = bytes >= 3072 || (Layout() & reserved);
     slot_->reader.prefetch(bytes >= 6144 ? 2048 : paired ? 1024 : 512);
 #else
