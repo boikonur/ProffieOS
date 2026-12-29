@@ -83,8 +83,16 @@ public:
       // mount/unmount and nested ownership changes outside this window.
       if (sd_locked.get() == 1 && !__get_IPSR()) {
         cache_service_.set(true);
-        for (AudioStreamWork *d = data_streams; d; d = d->next_)
-          d->PrepareForLock();
+        // Give every voice a turn before topping up any one of them.
+        // Otherwise later players can drain while the first one fills.
+        unsigned pass = 0;
+        bool more;
+        do {
+          more = false;
+          for (AudioStreamWork *d = data_streams; d; d = d->next_)
+            more |= d->PrepareForLock(pass);
+          ++pass;
+        } while (more);
       }
 #endif
     } else {
@@ -116,7 +124,9 @@ public:
   }
 protected:
 #ifdef ARDUINO_ARCH_STM32L4
-  virtual void PrepareForLock() {}
+  // At most one transfer per pass. Implementations must bound the
+  // number of passes even when the interrupt keeps consuming data.
+  virtual bool PrepareForLock(unsigned) { return false; }
   virtual void FillFromCache() {}
 #endif
   virtual bool FillBuffer() = 0;

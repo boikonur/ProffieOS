@@ -108,8 +108,8 @@ public:
   }
 
 #ifdef PROFFIE_WAV_CACHE_SERVICE
-  void PrepareForLock() override {
-    if (!pause_.get() && wav.CanDecodeCached()) wav.Prefetch();
+  bool PrepareForLock(unsigned pass) override {
+    return !pause_.get() && wav.CanDecodeCached() && wav.Prefetch(pass);
   }
 
   void FillFromCache() override {

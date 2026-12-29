@@ -440,10 +440,11 @@ public:
     return decoding_.get() && run_.get() && file_.CanReadCached();
   }
   void UseCacheOnly(bool enabled) { cache_only_ = enabled; }
-  void Prefetch() {
-    // Limit preparation even if the interrupt keeps consuming the cache.
-    for (unsigned i = 0; i < (WAV_READ_AHEAD_BYTES + 2047) / 2048; ++i)
-      file_.Prefetch();
+  bool Prefetch(unsigned pass) {
+    const unsigned limit = file_.PrefetchPasses();
+    if (pass >= limit) return false;
+    file_.Prefetch();
+    return pass + 1 < limit;
   }
 #endif
   // Called from interrupt handler.
