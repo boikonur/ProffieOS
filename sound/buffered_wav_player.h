@@ -108,8 +108,11 @@ public:
   }
 
 #ifdef PROFFIE_WAV_CACHE_SERVICE
-  void PrepareForLock() override {
-    if (!pause_.get() && wav.CanDecodeCached()) wav.Prefetch();
+#ifdef PROFFIE_WAV_SHARED_POOL
+  void PrepareCache() override { WavFileReader::PrepareCache(); }
+#endif
+  bool PrepareForLock(unsigned pass) override {
+    return !pause_.get() && wav.CanDecodeCached() && wav.Prefetch(pass);
   }
 
   void FillFromCache() override {
