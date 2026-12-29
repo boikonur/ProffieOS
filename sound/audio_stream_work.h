@@ -82,6 +82,10 @@ public:
       // Only a foreground transaction can be preempted by PendSV. Keep
       // mount/unmount and nested ownership changes outside this window.
       if (sd_locked.get() == 1 && !__get_IPSR()) {
+        // A stopped voice can leave a pool resize pending. Reclaim its
+        // space before allowing PendSV to access any retained slices.
+        for (AudioStreamWork *d = data_streams; d; d = d->next_)
+          d->PrepareCache();
         cache_service_.set(true);
         // Give every voice a turn before topping up any one of them.
         // Otherwise later players can drain while the first one fills.
@@ -124,6 +128,7 @@ public:
   }
 protected:
 #ifdef ARDUINO_ARCH_STM32L4
+  virtual void PrepareCache() {}
   // At most one transfer per pass. Implementations must bound the
   // number of passes even when the interrupt keeps consuming data.
   virtual bool PrepareForLock(unsigned) { return false; }
