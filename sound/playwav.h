@@ -206,6 +206,17 @@ private:
     else AbortDecodeBytes("Unsupported sample size.");
   }
 
+  // RIFF chunk lengths exclude the alignment byte. Accept unpadded data
+  // at EOF, and check the whole skip before adding offsets or seeking.
+  bool SkipChunk(uint32_t bytes) {
+    const uint32_t pos = file_.Tell();
+    const uint32_t size = file_.FileSize();
+    if (pos > size || bytes > size - pos) return false;
+    if (bytes < size - pos) bytes += (pos + bytes) & 1;
+    if (bytes) file_.Skip(bytes);
+    return file_.Tell() == pos + bytes;
+  }
+
   int ReadFile(int n) {
     SCOPED_PROFILER();
     return file_.Read(buffer + 8, n);
@@ -269,7 +280,7 @@ private:
 
           len_ = header(1);
           if (header(0) != 0x20746D66) {  // 'fmt '
-            file_.Skip(len_);
+            if (!SkipChunk(len_)) goto fail;
             continue;
           }
           if (len_ < 16) {
@@ -283,7 +294,7 @@ private:
           default_output->println("Read failed.");
           goto fail;
         }
-        if (len_ > 16) file_.Skip(len_ - 16);
+        if (len_ > 16 && !SkipChunk(len_ - 16)) goto fail;
         if ((header(0) & 0xffff) != 1) {
           default_output->println("Wrong format.");
           goto fail;
@@ -322,11 +333,12 @@ private:
 #if PROFFIE_WAV_READ_AHEAD
           if (file_.Failed()) goto fail;
 #endif
+          if ((file_.Tell() & 1) && !SkipChunk(0)) goto fail;
           if (file_.Tell() == file_.FileSize()) break;
           if (ReadFile(8) != 8) goto fail;
           len_ = header(1);
           if (header(0) != 0x61746164) {
-            file_.Skip(len_);
+            if (!SkipChunk(len_)) goto fail;
             continue;
           }
         } else {
