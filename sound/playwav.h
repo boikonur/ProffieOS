@@ -347,6 +347,8 @@ private:
           len_ = file_.FileSize() - file_.Tell();
         }
         if (!len_) continue;
+        // A looping file needs at least one complete frame to make progress.
+        if (len_ < channels_ * bits_ / 8) goto fail;
         sample_bytes_.set(len_);
 
         if (start_ != 0.0) {
@@ -454,7 +456,8 @@ public:
     to_read_ = to_read;
     loop();
 #ifdef PROFFIE_WAV_CACHE_SERVICE
-    if (cache_only_ && !run_.get()) {
+    if (!run_.get() && !effect_.get()) {
+      if (!cache_only_) file_.ReleaseIdleCache();
       // A stop while decoding must win over the coroutine's next yield.
       state_machine_.reset_state_machine();
       written_ = num_samples_ = 0;
