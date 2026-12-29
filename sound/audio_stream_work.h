@@ -27,6 +27,7 @@ public:
     for (AudioStreamWork** d = &data_streams; *d; d = &(*d)->next_) {
       if (*d == this) {
         *d = next_;
+        return;
       }
     }
   }

@@ -259,6 +259,7 @@ private:
         YIELD();
         old_file_id_ = new_file_id_;
       }
+      sample_bytes_.set(0);
       wav_ = endswith(".wav", filename_);
       if (wav_) {
         if (ReadFile(12) != 12) {
@@ -345,9 +346,10 @@ private:
           if (file_.Tell() >= file_.FileSize()) break;
           len_ = file_.FileSize() - file_.Tell();
         }
+        if (!len_) continue;
         sample_bytes_.set(len_);
 
-        if (len_ && start_ != 0.0) {
+        if (start_ != 0.0) {
           int samples = Fmod(start_, length()) * rate_;
           int bytes_to_skip = samples * channels_ * bits_ / 8;
           file_.Skip(bytes_to_skip);
@@ -410,7 +412,9 @@ private:
         YIELD();
       }
 
-      // EOF;
+      // A looping file without any data must not rewind indefinitely
+      // in this invocation of the decoder.
+      if (!sample_bytes_.get()) goto fail;
       run_.set(false);
       continue;
 
@@ -461,6 +465,11 @@ public:
   }
 
   bool eof() const override {
+#ifdef PROFFIE_WAV_CACHE_SERVICE
+    // A DMA stop can race a RAM-only refill. Leave the producer eligible
+    // for one unlocked pass so idle file handles can be released.
+    if (cache_only_) return false;
+#endif
     return !run_.get();
   }
 
