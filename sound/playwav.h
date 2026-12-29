@@ -1,7 +1,7 @@
 #ifndef SOUND_PLAYWAV_H
 #define SOUND_PLAYWAV_H
 
-#include "../common/file_reader.h"
+#include "wav_file_reader.h"
 #include "../common/state_machine.h"
 #include "audiostream.h"
 
@@ -207,7 +207,14 @@ private:
   void loop() {
     STATE_MACHINE_BEGIN();
     while (true) {
-      while (!run_.get() && !effect_.get()) YIELD();
+      while (!run_.get() && !effect_.get()) {
+#if PROFFIE_WAV_READ_AHEAD
+        // StopFromReader runs in the audio interrupt. Defer file I/O and
+        // return its slot here, when the normal decoder is idle.
+        file_.ReleaseIdleCache();
+#endif
+        YIELD();
+      }
       if (!run_.get()) {
         new_file_id_ = old_file_id_.GetFollowing(effect_.get());
         if (!new_file_id_) goto fail;
@@ -215,7 +222,7 @@ private:
         run_.set(true);
         effect_.set(effect_.get()->GetFollowing());
       }
-      if (new_file_id_ && new_file_id_ == old_file_id_) {
+      if (new_file_id_ && new_file_id_ == old_file_id_ && file_.IsOpen()) {
         // Minor optimization: If we're reading the same file
         // as before, then seek to 0 instead of open/close file.
         file_.Rewind();
@@ -300,7 +307,11 @@ private:
 
       while (true) {
         if (wav_) {
-          if (ReadFile(8) != 8) break;
+#if PROFFIE_WAV_READ_AHEAD
+          if (file_.Failed()) goto fail;
+#endif
+          if (file_.Tell() == file_.FileSize()) break;
+          if (ReadFile(8) != 8) goto fail;
           len_ = header(1);
           if (header(0) != 0x61746164) {
             file_.Skip(len_);
@@ -323,8 +334,7 @@ private:
         while (len_) {
           {
             int bytes_read = ReadFile(file_.AlignRead(std::min<size_t>(len_, 512u)));
-            if (bytes_read <= 0)
-              break;
+            if (bytes_read <= 0) goto fail;
             len_ -= bytes_read;
             end_ = buffer + 8 + bytes_read;
           }
@@ -360,6 +370,9 @@ private:
       continue;
 
   fail:
+      // A retry or following effect must not spin on a poisoned reader.
+      effect_.set(nullptr);
+      Close();
       run_.set(false);
       YIELD();
     }
@@ -431,7 +444,7 @@ private:
 
   bool wav_;
 
-  FileReader file_;
+  WavFileReader file_;
 
   size_t len_ = 0;
   POAtomic<size_t> sample_bytes_;
