@@ -23,7 +23,7 @@ During an outer foreground SD lock, read-ahead gives each active voice a turn be
 
 ## Choosing a write policy
 
-Prefer `TryLockSDForBackgroundWrite()` for work that can wait for silence. On STM32L4 with audio and SD, it refuses busy, unmounted or USB-owned storage. On refusal keep the data and offset unchanged and return to the main loop. A successful call owns one lock. Check the target volume, write and check the result, then release with `LOCK_SD(false)` even on failure. Automatic global saves use this guard on mounted cards.
+Prefer `TryLockSDForBackgroundWrite()` for work that can wait for silence. On STM32L4 with audio and SD, it refuses busy, unmounted or USB-owned storage. On refusal keep the data and offset unchanged and return to the main loop. A successful call owns one lock. Check the target volume, write and check the result, then release with `LOCK_SD(false)` even on failure. On V3, automatic global saves use this guard on mounted cards. V1 and V2 retain the previous idle-save checks and lock sequence to preserve their smaller builds.
 
 ### Sustained transfers with stable audio
 
@@ -31,7 +31,7 @@ The optional `AudioWriteReserve` API supports V3 with a shared pool of at least 
 
 The DMA callback mixes up to two blocks of 44 samples and plays the oldest. It borrows 16 KiB from the existing input pool, leaving 8 KiB for the WAV readers at the default setting. The same callback and player rings serve both modes. The queue holds up to 185 future blocks. Each new transaction requires at least 174 blocks at the readiness check. The foreground returns to the loop between attempts so ordinary file service can replenish the queue.
 
-Example for a mounted volume and an open, checked file, with ownership retained by the same foreground transfer. Call `Begin()` once while stable WAVs are playing. If it returns false, defer the transfer. When it succeeds use a poll function like this for each already prepared, aligned 4 KiB chunk.
+Example for a mounted volume and an open, checked file, with ownership retained by the same foreground transfer. Call `Begin()` once while stable WAVs are playing. If it returns false, defer the transfer. When it succeeds use a poll function like this for each already prepared, aligned 4 KiB chunk. Put the example in a header included after the audio declarations so Arduino does not generate a prototype ahead of the enum.
 
 ```cpp
 #if defined(PROFFIE_WAV_WRITE_RESERVE) && defined(DOSFS_HAS_WAIT_WRITE)
