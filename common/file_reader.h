@@ -533,6 +533,8 @@ public:
   FileReader f;
   SafeFileHeader header;
   ConfigFileExt ext;
+  bool read_error = false;
+  bool obsolete = false;
 
   FileValidator(const char* dir, const char* basename, ConfigFileExt x) : ext(x) {
     PathHelper full_name(dir, basename, ext == ConfigFileExt::CONFIG_INI ? "ini" : "tmp");
@@ -541,17 +543,24 @@ public:
     header.length = 0;
     SafeFileHeader2 tmp;
     memset(&tmp, 0, sizeof(tmp));
-    if (f.Read((uint8_t*)&tmp, sizeof(tmp)) != sizeof(tmp)) return;
+    if (!f.IsOpen()) return;
+    if (f.Read((uint8_t*)&tmp, sizeof(tmp)) != sizeof(tmp)) {
+      // A small legacy text file may legitimately end before the header.
+      read_error = f.Tell() != f.FileSize();
+      return;
+    }
     if (memcmp(&tmp.a, &tmp.b, sizeof(tmp.a))) {
       return;
     }
 #ifndef KEEP_SAVEFILES_WHEN_PROGRAMMING
     if (memcmp(&tmp.installed, install_time, sizeof(tmp.installed))) {
+      obsolete = tmp.a.magic == 0xFF1E5AFE;
       return;
     }
 #endif
     header = tmp.a;
     f.Seek(512);
+    read_error = f.Tell() != 512;
   }
 
   bool validHeader() const {
@@ -571,12 +580,16 @@ public:
     CheckSummer checksum;
     while (l > 0) {
       int n = std::min<uint32_t>(l, NELEM(buffer));
-      if (f.Read(buffer, n) != n) return false;
+      if (f.Read(buffer, n) != n) {
+        read_error = true;
+        return false;
+      }
       checksum.Write(buffer, n);
       l -= n;
     }
     f.Seek(512);
-    return header.checksum == checksum.checksum_;
+    read_error = f.Tell() != 512;
+    return !read_error && header.checksum == checksum.checksum_;
   }
 };
 

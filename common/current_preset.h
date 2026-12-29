@@ -271,13 +271,13 @@ public:
     return true;
   }
 
-  FileReader *OpenPresets2(FileSelector* fs) {
+  FileReader *OpenPresets2(FileSelector* fs, bool refresh) {
     if (GetSaveDir() != read_from_save_dir_) {
       read_from_ext_ = ConfigFileExt::CONFIG_UNKNOWN;
       iteration_ = 0;
       read_from_save_dir_ = GetSaveDir();
     }
-    if (iteration_) {
+    if (iteration_ && !refresh) {
       if (read_from_ext_ == ConfigFileExt::CONFIG_INI) {
 	return & fs->ini.f;
       } else if(read_from_ext_ == ConfigFileExt::CONFIG_TMP) {
@@ -285,14 +285,17 @@ public:
       }
     }
     if (TryValidator(fs->a)) return & fs->a->f;
+    if (refresh && fs->a->read_error) return nullptr;
     if (TryValidator(fs->b)) return & fs->b->f;
+    if (refresh && fs->b->read_error) return nullptr;
     if (TryPlain(&fs->ini)) return & fs->ini.f;
     if (TryPlain(&fs->tmp)) return & fs->tmp.f;
     return nullptr;
   }
 
-  FileReader *OpenPresets(FileSelector* fs) {
-    FileReader* ret = OpenPresets2(fs);
+  FileReader *OpenPresets(FileSelector* fs, bool refresh = false) {
+    FileReader* ret = OpenPresets2(fs, refresh);
+    if (!ret) return nullptr;
     if (read_from_ext_ == ConfigFileExt::CONFIG_INI) {
       fs->tmp.f.Close();
     }
@@ -316,7 +319,8 @@ public:
       tmp.Write(&f);
     }
     f.Write("end\n");
-    f.Close(++iteration_);
+    if (!f.Close(iteration_ + 1)) return false;
+    ++iteration_;
     return true;
 #endif
   }
@@ -357,6 +361,37 @@ public:
 #endif
   }
 
+#ifdef ENABLE_SD
+  // Check both slots before selecting a source. If the newest file
+  // couldn't be opened, using an older copy would overwrite the newer one.
+  bool ReadableOrAbsent(FileValidator& slot) {
+    if (slot.f.IsOpen()) return !slot.read_error;
+    PathHelper path(GetSaveDir(), "presets", slot.ext == ConfigFileExt::CONFIG_INI ? "ini" : "tmp");
+#ifdef ARDUINO_ARCH_STM32L4
+    unsigned char attr;
+    int status = f_getattr(path, &attr);
+    return status == F_ERR_NOTFOUND || status == F_ERR_INVALIDDIR;
+#else
+    return !LSFS::Exists(path);
+#endif
+  }
+
+  // Only initialize missing slots or an earlier installation. An
+  // unreadable header isn't evidence that the file can be replaced.
+  bool CanInitializePresetFile(FileValidator& slot) {
+    if (!slot.f.IsOpen() || slot.obsolete) return true;
+#ifndef KEEP_SAVEFILES_WHEN_PROGRAMMING
+    char installed[sizeof(install_time) - 1];
+    slot.f.Seek(0);
+    return slot.f.Expect("installed=") &&
+           slot.f.Read((uint8_t*)installed, sizeof(installed)) == sizeof(installed) &&
+           memcmp(installed, install_time, sizeof(installed)) != 0;
+#else
+    return false;
+#endif
+  }
+#endif
+
   void SaveAtLocked(int position) {
 #ifdef ENABLE_DEBUG
     if (GetSaveDir() != read_from_save_dir_) {
@@ -364,27 +399,32 @@ public:
     }
 #endif
 #ifdef ENABLE_SD
-
     DOVALIDATE(*this);
-    FileSelector fs(GetSaveDir(), "presets");
-    FileReader *f = OpenPresets(&fs);
-    if (!f) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      FileSelector fs(GetSaveDir(), "presets");
+      if (!ReadableOrAbsent(fs.ini) || !ReadableOrAbsent(fs.tmp)) break;
+      // Revalidate the source even if the last read cached its slot.
+      FileReader *f = OpenPresets(&fs, true);
+      if (fs.ini.read_error || fs.tmp.read_error) break;
+      if (f) {
+        if (f->IsOpen() && WritePresets(position, fs, f)) return;
+        break;
+      }
+      if (attempt || !CanInitializePresetFile(fs.ini) || !CanInitializePresetFile(fs.tmp)) break;
       fs.Close();
-      CreateINI();
-      SaveAtLocked(position);
-      return;
+      if (!CreateINI()) break;
     }
+    STDERR << "Preset save failed.\n";
+#endif
+  }
+
+#ifdef ENABLE_SD
+  bool WritePresets(int position, FileSelector& fs, FileReader* f) {
     DOVALIDATE(*this);
-
-    if (read_from_ext_ == ConfigFileExt::CONFIG_INI) {
-      read_from_ext_ = ConfigFileExt::CONFIG_TMP;
-    } else {
-      read_from_ext_ = ConfigFileExt::CONFIG_INI;
-    }
-    iteration_++;
-
-    PathHelper tmp_fn(GetSaveDir(), "presets", read_from_ext_ == ConfigFileExt::CONFIG_INI ? "ini" : "tmp");
-    STDERR << "Creating file " << tmp_fn << " iteration = " << iteration_ << "\n";
+    ConfigFileExt target = read_from_ext_ == ConfigFileExt::CONFIG_INI ?
+      ConfigFileExt::CONFIG_TMP : ConfigFileExt::CONFIG_INI;
+    PathHelper tmp_fn(GetSaveDir(), "presets", target == ConfigFileExt::CONFIG_INI ? "ini" : "tmp");
+    STDERR << "Creating file " << tmp_fn << " iteration = " << (iteration_ + 1) << "\n";
 
     BufferedFileWriter out(tmp_fn);
     DOVALIDATE(*this);
@@ -409,12 +449,20 @@ public:
 	}
       }
     }
+    // Read() stops at the end marker. A truncated source must not
+    // become the newest preset file.
+    char marker[33];
+    f->readVariable(marker);
+    if (strcmp(marker, "end")) return false;
     fs.Close();
     out.Write("end\n");
-    out.Close(iteration_);
+    if (!out.Close(iteration_ + 1)) return false;
+    ++iteration_;
+    read_from_ext_ = target;
     preset_num = position;
-#endif
+    return true;
   }
+#endif
 
   // position = 0 -> first spot
   // position = N -> last
