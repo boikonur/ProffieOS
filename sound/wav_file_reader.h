@@ -186,7 +186,15 @@ public:
 #endif
   }
   void Prefetch() {
-    if (slot_) slot_->reader.prefetch();
+    if (!slot_) return;
+#if defined(PROFFIE_WAV_SHARED_POOL) && defined(DOSFS_BUFFERED_READER_MINIMUM)
+    // Batch small transfers, leaving at least two thirds of a normal
+    // slice available before a top-up. Tiny pools refill every sector.
+    const size_t bytes = slot_->reader.capacity();
+    slot_->reader.prefetch(bytes >= 6144 ? 2048 : bytes >= 3072 ? 1024 : 512);
+#else
+    slot_->reader.prefetch();
+#endif
   }
 #endif
 
