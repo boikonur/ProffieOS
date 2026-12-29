@@ -154,11 +154,10 @@ public:
     Close();
 #ifdef ENABLE_SD
     new (&sd_file_) File;
+    type_ = TYPE_SD;
     sd_file_ = LSFS::OpenRW(filename);
-    if (sd_file_) {
-      type_ = TYPE_SD;
-      return true;
-    }
+    if (sd_file_) return true;
+    Close();
 #endif
     return false;
   }
@@ -186,6 +185,41 @@ public:
     type_ = TYPE_MEM;
     mem_file_ = MemFile();
   }
+  bool SeekForWrite(uint32_t offset) {
+#if defined(ENABLE_SD) && defined(ARDUINO_ARCH_STM32L4)
+    return type_ == TYPE_SD && sd_file_.seek(offset);
+#else
+    Seek(offset);
+    return Tell() == offset;
+#endif
+  }
+
+  bool FlushWrite() {
+#if defined(ENABLE_SD) && defined(ARDUINO_ARCH_STM32L4)
+    if (type_ != TYPE_SD || !sd_file_) return false;
+    sd_file_.flush();
+    return !sd_file_.getWriteError();
+#else
+    return IsOpen();
+#endif
+  }
+
+  bool CloseWrite() {
+#if defined(ENABLE_SD) && defined(ARDUINO_ARCH_STM32L4)
+    if (type_ == TYPE_SD) {
+      sd_file_.close();
+      bool ok = !sd_file_.getWriteError();
+      sd_file_.~File();
+      type_ = TYPE_MEM;
+      new (&mem_file_) MemFile;
+      return ok;
+    }
+#endif
+    bool ok = IsOpen();
+    Close();
+    return ok;
+  }
+
   int Read(uint8_t* dest, int bytes) {
     RUN_ALL(read(dest, bytes))
     return 0;
@@ -507,7 +541,7 @@ public:
     header.length = 0;
     SafeFileHeader2 tmp;
     memset(&tmp, 0, sizeof(tmp));
-    f.Read((uint8_t*)&tmp, sizeof(tmp));
+    if (f.Read((uint8_t*)&tmp, sizeof(tmp)) != sizeof(tmp)) return;
     if (memcmp(&tmp.a, &tmp.b, sizeof(tmp.a))) {
       return;
     }
@@ -531,11 +565,13 @@ public:
   bool validateChecksum() {
     if (!validHeader()) return false;
     uint8_t buffer[512];
-    int l = header.length;
+    uint32_t size = f.FileSize();
+    if (size < 512 || header.length > size - 512) return false;
+    uint32_t l = header.length;
     CheckSummer checksum;
     while (l > 0) {
-      int n = std::min<int>(l, NELEM(buffer));
-      f.Read(buffer, n);
+      int n = std::min<uint32_t>(l, NELEM(buffer));
+      if (f.Read(buffer, n) != n) return false;
       checksum.Write(buffer, n);
       l -= n;
     }
@@ -580,82 +616,90 @@ class BufferedFileWriter {
 private:
   FileReader f;
   CheckSummer checksum;
+  bool ok_ = false;
 #ifdef PROFFIEOS_BUFFER_WRITES
   uint32_t position = 0;
   uint8_t buffer[512];
-#endif  
+#endif
 
 public:
-
   BufferedFileWriter(const char* path) {
-    f.OpenRW(path);
-    if (!f.IsOpen()) {
+    if (!f.OpenRW(path)) {
       STDOUT << "OpenRW fail: " << path << "\n";
       return;
     }
-    // Allocate file size.
-    if (f.FileSize() < MAX_CONFIG_FILE_SIZE) {
+    // Extend partial files from EOF, leaving the old header alone until commit.
+    uint32_t size = f.FileSize();
+    if (size < MAX_CONFIG_FILE_SIZE) {
 #ifndef PROFFIEOS_BUFFER_WRITES
       uint8_t buffer[512];
 #endif
       memset(buffer, 0, sizeof(buffer));
-      for (int i = (MAX_CONFIG_FILE_SIZE - f.FileSize() + 511) / 512; i > 0; i--) {
-	f.Write(buffer, NELEM(buffer));
+      if (size && !f.SeekForWrite(size)) return;
+      while (size < MAX_CONFIG_FILE_SIZE) {
+        int n = std::min<uint32_t>(sizeof(buffer), MAX_CONFIG_FILE_SIZE - size);
+        if (f.Write(buffer, n) != n) return;
+        size += n;
       }
     }
-    f.Seek(512);
+    ok_ = f.SeekForWrite(512);
   }
 
   void Flush() {
-#ifdef PROFFIEOS_BUFFER_WRITES    
+#ifdef PROFFIEOS_BUFFER_WRITES
     uint32_t pos_in_buffer = position & (NELEM(buffer)-1);
-    if (pos_in_buffer) {
+    if (ok_ && pos_in_buffer) {
       memset(buffer + pos_in_buffer, 0, NELEM(buffer) - pos_in_buffer);
-      int ret = f.Write(buffer, NELEM(buffer));
-      if (ret != NELEM(buffer)) {
-	STDERR << "FILE WRITE FAILED: " << ret << "\n";
-      }
+      ok_ = f.Write(buffer, sizeof(buffer)) == sizeof(buffer);
     }
 #endif
   }
 
-  void Close(uint32_t iteration) {
+  bool Close(uint32_t iteration) {
 #ifdef PROFFIEOS_BUFFER_WRITES
     uint32_t length = position;
-#else    
+#else
     uint32_t length = f.Tell() - 512;
-#endif    
+#endif
     uint32_t cksum = checksum.checksum_;
     Flush();
-    f.Seek(0);
-    // position = 0;
-    Write32(0xFF1E5AFE); Write32(cksum); Write32(iteration); Write32(length);
-    Write32(0xFF1E5AFE); Write32(cksum); Write32(iteration); Write32(length);
-    Write(install_time);
-    Flush();
-    f.Close();
+    // Do not publish a newer header if any payload write failed.
+    if (ok_ && f.FlushWrite() && f.SeekForWrite(0)) {
+#ifdef PROFFIEOS_BUFFER_WRITES
+      position = 0;
+#endif
+      Write32(0xFF1E5AFE); Write32(cksum); Write32(iteration); Write32(length);
+      Write32(0xFF1E5AFE); Write32(cksum); Write32(iteration); Write32(length);
+      Write(install_time);
+      Flush();
+      ok_ = ok_ && f.FlushWrite();
+    } else {
+      ok_ = false;
+    }
+    return f.CloseWrite() && ok_;
   }
-  
+
   int Write(const uint8_t* dest, int bytes) {
+    if (!ok_ || bytes <= 0) return 0;
     checksum.Write(dest, bytes);
-#ifdef PROFFIEOS_BUFFER_WRITES    
-    while (bytes) {
+#ifdef PROFFIEOS_BUFFER_WRITES
+    int remaining = bytes;
+    while (remaining) {
       uint32_t pos_in_buffer = position & (NELEM(buffer)-1);
-      uint32_t to_copy = std::min<uint32_t>(bytes, NELEM(buffer) - pos_in_buffer);
-      memcpy(buffer + pos_in_buffer, dest, bytes);
-
+      uint32_t to_copy = std::min<uint32_t>(remaining, NELEM(buffer) - pos_in_buffer);
+      memcpy(buffer + pos_in_buffer, dest, to_copy);
       position += to_copy;
-      bytes -= to_copy;
-      dest -= to_copy;
-
+      remaining -= to_copy;
+      dest += to_copy;
       if ((pos_in_buffer + to_copy) == NELEM(buffer)) {
-	f.Write(buffer, NELEM(buffer));
+        ok_ = f.Write(buffer, sizeof(buffer)) == sizeof(buffer);
+        if (!ok_) return 0;
       }
     }
 #else
-    f.Write(dest, bytes);
-#endif    
-    return 0;
+    ok_ = f.Write(dest, bytes) == bytes;
+#endif
+    return ok_ ? bytes : 0;
   }
   int Write(uint8_t c) { return Write(&c, 1); }
   int Write32(uint32_t c) { return Write((uint8_t*)&c, 4); }
