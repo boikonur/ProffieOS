@@ -9,6 +9,27 @@
 #if __has_include(<DOSFSBufferedReader.h>)
 #include <DOSFSBufferedReader.h>
 
+// With the external-buffer API, share the V3 budget among active files.
+// Either legacy override still selects fixed-size, dedicated slots.
+#if PROFFIEBOARD_VERSION == 3 && defined(DOSFS_BUFFERED_READER_EXTERNAL) && \
+    !defined(WAV_READ_AHEAD_BYTES) && !defined(WAV_READ_AHEAD_FILES)
+#ifndef WAV_READ_AHEAD_POOL_BYTES
+#define WAV_READ_AHEAD_POOL_BYTES 24576
+#endif
+#define PROFFIE_WAV_SHARED_POOL
+#ifdef NUM_WAV_PLAYERS
+#define WAV_READ_AHEAD_FILES NUM_WAV_PLAYERS
+#else
+// Standalone decoder builds may not include sound.h.
+#define WAV_READ_AHEAD_FILES 7
+#endif
+// The prefetch loop uses the largest possible share as its upper bound.
+#define WAV_READ_AHEAD_BYTES (((WAV_READ_AHEAD_POOL_BYTES / 512 + 1) / 2) * 512)
+static_assert(WAV_READ_AHEAD_POOL_BYTES % 512 == 0 &&
+              (!WAV_READ_AHEAD_POOL_BYTES || WAV_READ_AHEAD_POOL_BYTES / 512 >= WAV_READ_AHEAD_FILES),
+              "Use zero or at least one whole sector per WAV player");
+#endif
+
 #ifndef WAV_READ_AHEAD_BYTES
 #if PROFFIEBOARD_VERSION == 3
 #ifdef DOSFS_BUFFERED_READER_PREFETCH
@@ -41,10 +62,42 @@
 // rules as FileReader. Cache-only service never changes slot ownership.
 class WavFileReader {
   struct Slot {
+#ifdef PROFFIE_WAV_SHARED_POOL
+    DOSFSExternalReader reader;
+#else
     DOSFSBufferedReader<WAV_READ_AHEAD_BYTES> reader;
+#endif
     bool busy = false;
   };
   static Slot slots_[WAV_READ_AHEAD_FILES];
+#ifdef PROFFIE_WAV_SHARED_POOL
+  alignas(4) static uint8_t pool_[WAV_READ_AHEAD_POOL_BYTES];
+  static bool resize_pending_;
+
+  // Only normal decoder service can change the layout. bind() keeps the
+  // logical cursor and only invalidates a window whose slice has changed.
+  // Never redistribute in prefetch, cache-only service or foreground close.
+  static void Redistribute() {
+    resize_pending_ = false;
+    unsigned active = 0;
+    for (auto& slot : slots_) active += slot.busy;
+    // Leave room for a second voice without disturbing the first one.
+    const unsigned shares = std::max(active, 2u);
+    constexpr unsigned sectors = WAV_READ_AHEAD_POOL_BYTES / 512;
+    const unsigned base = sectors / shares, extra = sectors % shares;
+    unsigned index = 0, offset = 0;
+    for (auto& slot : slots_) {
+      if (!slot.busy) continue;
+      // Either half is valid for a lone survivor. Retaining the second
+      // half saves a seek when the first voice stops or changes effects.
+      if (active == 1 && base && slot.reader.capacity() >= base * 512) return;
+      const unsigned bytes = (base + (index < extra)) * 512;
+      slot.reader.bind(pool_ + offset, bytes);
+      offset += bytes;
+      ++index;
+    }
+  }
+#endif
   Slot* slot_ = nullptr;
   FileReader plain_;
   bool seek_failed_ = false;
@@ -66,6 +119,9 @@ public:
         return false;
       }
       slot_ = &slot;
+#ifdef PROFFIE_WAV_SHARED_POOL
+      Redistribute();
+#endif
       return true;
     }
     return plain_.OpenFast(name);
@@ -79,6 +135,9 @@ public:
     slot_ = nullptr;
     slot->reader.close();
     slot->busy = false;
+#ifdef PROFFIE_WAV_SHARED_POOL
+    resize_pending_ = true;
+#endif
     seek_failed_ = false;
   }
 
@@ -95,6 +154,9 @@ public:
     if (n <= 0) return 0;
     if (!slot_) return plain_.Read(dst, n);
     if (Failed()) return -1;
+#ifdef PROFFIE_WAV_SHARED_POOL
+    if (resize_pending_) Redistribute();
+#endif
     int got = slot_->reader.read(dst, n);
     return Failed() ? -1 : got;
   }
@@ -104,6 +166,15 @@ public:
   int ReadCached(uint8_t* dst, int n) {
     if (!slot_ || seek_failed_ || n <= 0) return 0;
     return slot_->reader.readCached(dst, n);
+  }
+  unsigned PrefetchPasses() const {
+    if (!slot_) return 0;
+#ifdef PROFFIE_WAV_SHARED_POOL
+    // A circular slice can split one batch across the wrap boundary.
+    return (slot_->reader.capacity() + 2047) / 2048 + 1;
+#else
+    return (WAV_READ_AHEAD_BYTES + 2047) / 2048;
+#endif
   }
   void Prefetch() {
     if (slot_) slot_->reader.prefetch();
@@ -131,6 +202,10 @@ public:
 };
 
 WavFileReader::Slot WavFileReader::slots_[WAV_READ_AHEAD_FILES];
+#ifdef PROFFIE_WAV_SHARED_POOL
+alignas(4) uint8_t WavFileReader::pool_[WAV_READ_AHEAD_POOL_BYTES];
+bool WavFileReader::resize_pending_ = false;
+#endif
 
 #else
 
