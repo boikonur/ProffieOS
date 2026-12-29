@@ -16,7 +16,6 @@
 #ifndef WAV_READ_AHEAD_POOL_BYTES
 #define WAV_READ_AHEAD_POOL_BYTES 24576
 #endif
-#define PROFFIE_WAV_SHARED_POOL
 #ifdef NUM_WAV_PLAYERS
 #define WAV_READ_AHEAD_FILES NUM_WAV_PLAYERS
 #else
@@ -25,6 +24,9 @@
 #endif
 // The prefetch loop uses the largest possible share as its upper bound.
 #define WAV_READ_AHEAD_BYTES (((WAV_READ_AHEAD_POOL_BYTES / 512 + 1) / 2) * 512)
+#if WAV_READ_AHEAD_POOL_BYTES > 0 && WAV_READ_AHEAD_FILES > 0
+#define PROFFIE_WAV_SHARED_POOL
+#endif
 static_assert(WAV_READ_AHEAD_POOL_BYTES % 512 == 0 &&
               (!WAV_READ_AHEAD_POOL_BYTES || WAV_READ_AHEAD_POOL_BYTES / 512 >= WAV_READ_AHEAD_FILES),
               "Use zero or at least one whole sector per WAV player");
@@ -74,9 +76,8 @@ class WavFileReader {
   alignas(4) static uint8_t pool_[WAV_READ_AHEAD_POOL_BYTES];
   static bool resize_pending_;
 
-  // Only normal decoder service can change the layout. bind() keeps the
-  // logical cursor and only invalidates a window whose slice has changed.
-  // Never redistribute in prefetch, cache-only service or foreground close.
+  // bind() preserves the logical cursor. Do not change the layout during
+  // prefetch, cache-only service or foreground close.
   static void Redistribute() {
     resize_pending_ = false;
     unsigned active = 0;
@@ -150,12 +151,20 @@ public:
     return slot_ && (seek_failed_ || slot_->reader.error());
   }
 
+#ifdef PROFFIE_WAV_SHARED_POOL
+  // A close can free space while other voices still have buffered samples.
+  // Reclaim it on normal reads or before enabling interrupt cache service.
+  static void PrepareCache() {
+    if (resize_pending_) Redistribute();
+  }
+#endif
+
   int Read(uint8_t* dst, int n) {
     if (n <= 0) return 0;
     if (!slot_) return plain_.Read(dst, n);
     if (Failed()) return -1;
 #ifdef PROFFIE_WAV_SHARED_POOL
-    if (resize_pending_) Redistribute();
+    PrepareCache();
 #endif
     int got = slot_->reader.read(dst, n);
     return Failed() ? -1 : got;
